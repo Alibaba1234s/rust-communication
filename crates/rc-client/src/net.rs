@@ -1,8 +1,9 @@
 //! Async TCP client bridge and optional embedded local server launcher.
 
+use crate::profile::LocalProfile;
 use rc_proto::{
-    ChannelInfo, ChannelKind, ChatMessage, ClientPacket, PresenceStatus, ServerPacket, UserInfo,
-    DEFAULT_TCP_PORT, DEFAULT_UDP_PORT,
+    ChannelInfo, ChatMessage, ClientPacket, ServerConfig, ServerPacket, UserInfo, DEFAULT_TCP_PORT,
+    DEFAULT_UDP_PORT,
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,8 +16,7 @@ pub struct SharedNetState {
     pub connected: bool,
     pub connecting: bool,
     pub status: String,
-    pub server_name: String,
-    pub server_description: String,
+    pub server_config: ServerConfig,
     pub my_user_id: u32,
     pub udp_port: u16,
     pub ping_ms: Option<u32>,
@@ -32,8 +32,7 @@ impl Default for SharedNetState {
             connected: false,
             connecting: false,
             status: "Bağlı değil".to_string(),
-            server_name: "Rust Communication".to_string(),
-            server_description: String::new(),
+            server_config: ServerConfig::default(),
             my_user_id: 0,
             udp_port: DEFAULT_UDP_PORT,
             ping_ms: None,
@@ -103,16 +102,21 @@ impl NetClient {
         }
     }
 
-    pub fn connect(
-        &mut self,
-        addr: String,
-        username: String,
-        color: [u8; 3],
-        bio: String,
-        status: PresenceStatus,
-        avatar_b64: Option<String>,
-    ) {
+    pub fn connect_with_profile(&mut self, profile: &LocalProfile) {
         self.disconnect();
+        let addr = profile.server_host.clone();
+        let hello = ClientPacket::Hello {
+            handle: profile.handle.clone(),
+            username: profile.username.clone(),
+            color: profile.color,
+            banner_color: profile.banner_color,
+            bio: profile.bio.clone(),
+            custom_status: profile.custom_status.clone(),
+            status: profile.status,
+            account_created_at: profile.account_created_at.clone(),
+            avatar_b64: profile.avatar_b64.clone(),
+        };
+
         let (tx, mut rx) = mpsc::unbounded_channel::<ClientPacket>();
         self.tx = Some(tx.clone());
         let st = self.state.clone();
@@ -146,13 +150,7 @@ impl NetClient {
             let _ = stream.set_nodelay(true);
             let (read_half, mut write_half) = stream.into_split();
 
-            let _ = tx.send(ClientPacket::Hello {
-                username,
-                color,
-                bio,
-                status,
-                avatar_b64,
-            });
+            let _ = tx.send(hello);
 
             let ping_tx = tx.clone();
             let last_ping_sent = Arc::new(Mutex::new((0u64, Instant::now())));
@@ -191,8 +189,7 @@ impl NetClient {
                     match pkt {
                         ServerPacket::Welcome {
                             user_id,
-                            server_name,
-                            server_description,
+                            server_config,
                             udp_port,
                             channels,
                             users,
@@ -202,21 +199,18 @@ impl NetClient {
                             g.connecting = false;
                             g.status = "Bağlı".to_string();
                             g.my_user_id = user_id;
-                            g.server_name = server_name;
-                            g.server_description = server_description;
+                            g.server_config = server_config;
                             g.udp_port = udp_port;
                             g.channels = channels;
                             g.users = users;
                             g.messages = history;
                         }
                         ServerPacket::StateSync {
-                            server_name,
-                            server_description,
+                            server_config,
                             channels,
                             users,
                         } => {
-                            g.server_name = server_name;
-                            g.server_description = server_description;
+                            g.server_config = server_config;
                             g.channels = channels;
                             g.users = users;
                         }
@@ -261,13 +255,5 @@ impl NetClient {
 
     pub fn send_chat(&self, channel_id: u32, text: String) {
         self.send(ClientPacket::SendChat { channel_id, text });
-    }
-
-    pub fn create_channel(&self, name: String, kind: ChannelKind) {
-        self.send(ClientPacket::CreateChannel { name, kind });
-    }
-
-    pub fn delete_channel(&self, channel_id: u32) {
-        self.send(ClientPacket::DeleteChannel { channel_id });
     }
 }

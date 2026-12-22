@@ -9,7 +9,7 @@ use avatar::{load_avatar_file_to_b64, AvatarCache};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use net::{NetClient, SharedNetState};
 use profile::{AppTheme, LocalProfile};
-use rc_proto::{ChannelKind, ClientPacket, PresenceStatus, UserInfo};
+use rc_proto::{ChannelKind, ClientPacket, PresenceStatus, ServerConfig, UserInfo};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use voice::{list_input_devices, list_output_devices, VoiceEngine};
@@ -18,7 +18,7 @@ const ACCENT_BLURPLE: Color32 = Color32::from_rgb(88, 101, 242);
 const ACCENT_GREEN: Color32 = Color32::from_rgb(35, 165, 90);
 const ACCENT_YELLOW: Color32 = Color32::from_rgb(240, 178, 50);
 const ACCENT_RED: Color32 = Color32::from_rgb(218, 55, 60);
-const ACCENT_GRAY: Color32 = Color32::from_rgb(128, 132, 142);
+const ACCENT_GRAY: Color32 = Color32::from_rgb(116, 122, 134);
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(242, 243, 245);
 const TEXT_MUTED: Color32 = Color32::from_rgb(148, 155, 164);
 
@@ -31,22 +31,33 @@ const PRESET_COLORS: &[[u8; 3]] = &[
     [14, 165, 233],
     [236, 72, 153],
     [20, 184, 166],
+    [30, 41, 59],
+    [124, 45, 18],
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
-    Profile,
-    Voice,
-    Server,
+    // User Settings
+    MyAccount,
+    ProfileCard,
+    // App Settings
+    VoiceAndVideo,
     Appearance,
+    // Server Settings
+    ServerOverview,
+    ServerChannels,
+    ServerMembers,
+    ServerConnection,
 }
 
+#[derive(Clone, Copy)]
 struct ThemePalette {
     rail: Color32,
     sidebar: Color32,
     chat: Color32,
     user_bar: Color32,
     input: Color32,
+    card: Color32,
 }
 
 fn palette_for(theme: AppTheme) -> ThemePalette {
@@ -55,27 +66,33 @@ fn palette_for(theme: AppTheme) -> ThemePalette {
             rail: Color32::from_rgb(18, 19, 22),
             sidebar: Color32::from_rgb(27, 29, 34),
             chat: Color32::from_rgb(35, 37, 43),
-            user_bar: Color32::from_rgb(22, 24, 28),
+            user_bar: Color32::from_rgb(20, 21, 25),
             input: Color32::from_rgb(45, 48, 56),
+            card: Color32::from_rgb(17, 18, 20),
         },
         AppTheme::OledBlack => ThemePalette {
-            rail: Color32::from_rgb(5, 5, 7),
-            sidebar: Color32::from_rgb(11, 11, 14),
-            chat: Color32::from_rgb(16, 16, 20),
-            user_bar: Color32::from_rgb(8, 8, 10),
-            input: Color32::from_rgb(26, 27, 33),
+            rail: Color32::from_rgb(4, 4, 6),
+            sidebar: Color32::from_rgb(10, 10, 13),
+            chat: Color32::from_rgb(15, 15, 19),
+            user_bar: Color32::from_rgb(7, 7, 9),
+            input: Color32::from_rgb(24, 25, 31),
+            card: Color32::from_rgb(8, 8, 11),
         },
         AppTheme::MidnightPurple => ThemePalette {
-            rail: Color32::from_rgb(17, 13, 28),
-            sidebar: Color32::from_rgb(25, 20, 40),
-            chat: Color32::from_rgb(32, 26, 52),
-            user_bar: Color32::from_rgb(20, 15, 33),
-            input: Color32::from_rgb(45, 38, 70),
+            rail: Color32::from_rgb(16, 12, 26),
+            sidebar: Color32::from_rgb(24, 19, 38),
+            chat: Color32::from_rgb(31, 25, 50),
+            user_bar: Color32::from_rgb(18, 14, 30),
+            input: Color32::from_rgb(44, 37, 68),
+            card: Color32::from_rgb(15, 11, 25),
         },
     }
 }
 
-fn presence_color(status: PresenceStatus) -> Color32 {
+fn presence_color(status: PresenceStatus, online: bool) -> Color32 {
+    if !online {
+        return ACCENT_GRAY;
+    }
     match status {
         PresenceStatus::Online => ACCENT_GREEN,
         PresenceStatus::Idle => ACCENT_YELLOW,
@@ -84,7 +101,10 @@ fn presence_color(status: PresenceStatus) -> Color32 {
     }
 }
 
-fn presence_label(status: PresenceStatus) -> &'static str {
+fn presence_label(status: PresenceStatus, online: bool) -> &'static str {
+    if !online {
+        return "Çevrimdışı";
+    }
     match status {
         PresenceStatus::Online => "Çevrimiçi",
         PresenceStatus::Idle => "Boşta",
@@ -105,28 +125,40 @@ struct RustCommApp {
     chat_draft: String,
     show_settings: bool,
     settings_tab: SettingsTab,
-    server_name_draft: String,
-    server_desc_draft: String,
+    server_cfg_draft: ServerConfig,
     new_channel_name: String,
+    new_channel_topic: String,
     new_channel_kind: ChannelKind,
-    show_new_channel: bool,
+    new_channel_limit: u32,
+    editing_channel_id: Option<u32>,
+    edit_ch_name: String,
+    edit_ch_topic: String,
+    edit_ch_limit: u32,
+    member_search: String,
+    show_new_channel_modal: bool,
     selected_volume_user: Option<u32>,
     inspecting_user_id: Option<u32>,
     last_voice_sync: (bool, bool, bool),
     auto_connect_pending: Option<Instant>,
     toast: Option<(String, Instant)>,
     applied_theme: AppTheme,
+    applied_scale: f32,
 }
 
 impl RustCommApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let profile = LocalProfile::load();
         apply_theme(&cc.egui_ctx, profile.theme);
+        cc.egui_ctx.set_pixels_per_point(profile.ui_scale);
 
         let voice = VoiceEngine::new();
         voice.shared.set_input_gain(profile.input_gain);
         voice.shared.set_output_gain(profile.output_gain);
         voice.shared.set_vad_threshold(profile.vad_threshold);
+        voice
+            .shared
+            .noise_filter
+            .store(profile.noise_filter, Ordering::Relaxed);
 
         let net = NetClient::new();
         net.start_local_server("Rust Communication".to_string());
@@ -138,6 +170,7 @@ impl RustCommApp {
             net,
             voice,
             applied_theme: profile.theme,
+            applied_scale: profile.ui_scale,
             profile,
             avatars: AvatarCache::new(),
             input_devices,
@@ -146,12 +179,18 @@ impl RustCommApp {
             active_voice_channel: None,
             chat_draft: String::new(),
             show_settings: false,
-            settings_tab: SettingsTab::Profile,
-            server_name_draft: "Rust Communication".to_string(),
-            server_desc_draft: "Düşük gecikmeli Rust ses ve sohbet sunucusu".to_string(),
+            settings_tab: SettingsTab::MyAccount,
+            server_cfg_draft: ServerConfig::default(),
             new_channel_name: String::new(),
+            new_channel_topic: String::new(),
             new_channel_kind: ChannelKind::Text,
-            show_new_channel: false,
+            new_channel_limit: 0,
+            editing_channel_id: None,
+            edit_ch_name: String::new(),
+            edit_ch_topic: String::new(),
+            edit_ch_limit: 0,
+            member_search: String::new(),
+            show_new_channel_modal: false,
             selected_volume_user: None,
             inspecting_user_id: None,
             last_voice_sync: (false, false, false),
@@ -162,6 +201,13 @@ impl RustCommApp {
 
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn open_settings(&mut self, tab: SettingsTab, snap: &SharedNetState) {
+        self.refresh_audio_devices();
+        self.server_cfg_draft = snap.server_config.clone();
+        self.settings_tab = tab;
+        self.show_settings = true;
     }
 
     fn host_only(&self) -> String {
@@ -175,14 +221,7 @@ impl RustCommApp {
     }
 
     fn connect_now(&mut self) {
-        self.net.connect(
-            self.profile.server_host.clone(),
-            self.profile.username.clone(),
-            self.profile.color,
-            self.profile.bio.clone(),
-            self.profile.status,
-            self.profile.avatar_b64.clone(),
-        );
+        self.net.connect_with_profile(&self.profile);
     }
 
     fn push_profile_to_server(&mut self) {
@@ -190,7 +229,9 @@ impl RustCommApp {
         self.net.send(ClientPacket::UpdateProfile {
             username: self.profile.username.clone(),
             color: self.profile.color,
+            banner_color: self.profile.banner_color,
             bio: self.profile.bio.clone(),
+            custom_status: self.profile.custom_status.clone(),
             status: self.profile.status,
             avatar_b64: self.profile.avatar_b64.clone(),
         });
@@ -260,37 +301,43 @@ impl RustCommApp {
         }
     }
 
-    fn draw_user_avatar(
+    #[allow(clippy::too_many_arguments)]
+    fn draw_avatar_rect(
         &mut self,
-        ui: &mut egui::Ui,
+        painter: &egui::Painter,
         ctx: &egui::Context,
+        rect: egui::Rect,
         cache_key: &str,
         name: &str,
         color: [u8; 3],
         avatar_b64: Option<&str>,
-        size: f32,
         speaking: bool,
-        presence: Option<PresenceStatus>,
+        presence: Option<(PresenceStatus, bool)>,
+        dimmed: bool,
+        bg_ring_color: Color32,
     ) {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
-        let painter = ui.painter();
         let center = rect.center();
+        let size = rect.width();
         let radius = size * 0.5;
+        let tint = if dimmed {
+            Color32::from_rgba_unmultiplied(180, 180, 190, 130)
+        } else {
+            Color32::WHITE
+        };
 
         if speaking {
-            painter.circle_stroke(center, radius + 2.0_f32, Stroke::new(2.2_f32, ACCENT_GREEN));
+            painter.circle_stroke(center, radius + 2.2_f32, Stroke::new(2.3_f32, ACCENT_GREEN));
         }
 
         let mut drew_img = false;
         if let Some(b64) = avatar_b64 {
             if let Some(tex) = self.avatars.get_or_decode(ctx, cache_key, b64) {
                 let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                painter.image(tex.id(), rect, uv, Color32::WHITE);
-                // Crisp rounded border overlay
+                painter.image(tex.id(), rect, uv, tint);
                 painter.rect_stroke(
                     rect,
                     CornerRadius::same((size * 0.25) as u8),
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 25)),
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
                     egui::StrokeKind::Inside,
                 );
                 drew_img = true;
@@ -298,11 +345,12 @@ impl RustCommApp {
         }
 
         if !drew_img {
-            painter.circle_filled(
-                center,
-                radius,
-                Color32::from_rgb(color[0], color[1], color[2]),
-            );
+            let base = if dimmed {
+                Color32::from_rgba_unmultiplied(color[0] / 2, color[1] / 2, color[2] / 2, 165)
+            } else {
+                Color32::from_rgb(color[0], color[1], color[2])
+            };
+            painter.circle_filled(center, radius, base);
             let initial = name
                 .chars()
                 .next()
@@ -314,16 +362,1462 @@ impl RustCommApp {
                 egui::Align2::CENTER_CENTER,
                 initial,
                 egui::FontId::proportional(size * 0.46),
-                Color32::WHITE,
+                tint,
             );
         }
 
-        if let Some(st) = presence {
-            let dot_r = (size * 0.17).clamp(3.5, 7.0);
-            let dot_pos = egui::pos2(rect.max.x - dot_r * 0.6, rect.max.y - dot_r * 0.6);
-            painter.circle_filled(dot_pos, dot_r + 1.5, Color32::from_rgb(22, 24, 28));
-            painter.circle_filled(dot_pos, dot_r, presence_color(st));
+        if let Some((st, online)) = presence {
+            let dot_r = (size * 0.165).clamp(3.8, 7.5);
+            let dot_pos = egui::pos2(rect.max.x - dot_r * 0.55, rect.max.y - dot_r * 0.55);
+            painter.circle_filled(dot_pos, dot_r + 1.8, bg_ring_color);
+            painter.circle_filled(dot_pos, dot_r, presence_color(st, online));
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_user_avatar(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        cache_key: &str,
+        name: &str,
+        color: [u8; 3],
+        avatar_b64: Option<&str>,
+        size: f32,
+        speaking: bool,
+        presence: Option<(PresenceStatus, bool)>,
+        dimmed: bool,
+        bg_ring_color: Color32,
+    ) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+        let painter = ui.painter().clone();
+        self.draw_avatar_rect(
+            &painter,
+            ctx,
+            rect,
+            cache_key,
+            name,
+            color,
+            avatar_b64,
+            speaking,
+            presence,
+            dimmed,
+            bg_ring_color,
+        );
+    }
+
+    /// Renders a rich Discord-style profile card (banner + overlapping avatar + badges + bio + join dates).
+    fn render_discord_profile_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        user: &UserInfo,
+        cache_key: &str,
+        is_self: bool,
+        pal: ThemePalette,
+    ) {
+        egui::Frame::NONE
+            .fill(pal.card)
+            .corner_radius(CornerRadius::same(14))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)))
+            .show(ui, |ui| {
+                let card_w = ui.available_width().clamp(280.0, 440.0);
+                ui.set_width(card_w);
+
+                // Top Banner + Overlapping Avatar header
+                let banner_h = 74.0;
+                let avatar_sz = 68.0;
+                let header_h = banner_h + 36.0;
+                let (hdr_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(card_w, header_h), egui::Sense::hover());
+                let painter = ui.painter().clone();
+
+                let banner_rect = egui::Rect::from_min_size(hdr_rect.min, Vec2::new(card_w, banner_h));
+                painter.rect_filled(
+                    banner_rect,
+                    CornerRadius {
+                        nw: 14,
+                        ne: 14,
+                        sw: 0,
+                        se: 0,
+                    },
+                    Color32::from_rgb(
+                        user.banner_color[0],
+                        user.banner_color[1],
+                        user.banner_color[2],
+                    ),
+                );
+
+                // Role pill on top-right of banner
+                if !user.role.is_empty() {
+                    let role_bg = if user.role == "Kurucu" {
+                        Color32::from_rgb(180, 118, 22)
+                    } else {
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 155)
+                    };
+                    let pill_rect = egui::Rect::from_min_size(
+                        egui::pos2(banner_rect.max.x - 86.0, banner_rect.min.y + 10.0),
+                        Vec2::new(74.0, 22.0),
+                    );
+                    painter.rect_filled(pill_rect, CornerRadius::same(11), role_bg);
+                    painter.text(
+                        pill_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        &user.role,
+                        egui::FontId::proportional(11.0),
+                        Color32::WHITE,
+                    );
+                }
+
+                // Cutout ring + Avatar overlapping banner bottom
+                let av_min = egui::pos2(hdr_rect.min.x + 16.0, hdr_rect.min.y + banner_h - 34.0);
+                let av_rect = egui::Rect::from_min_size(av_min, Vec2::splat(avatar_sz));
+                painter.circle_filled(av_rect.center(), avatar_sz * 0.5 + 5.0, pal.card);
+
+                self.draw_avatar_rect(
+                    &painter,
+                    ctx,
+                    av_rect,
+                    cache_key,
+                    &user.username,
+                    user.color,
+                    user.avatar_b64.as_deref(),
+                    user.speaking,
+                    Some((user.status, user.online)),
+                    false,
+                    pal.card,
+                );
+
+                // Body Details inside padded container
+                egui::Frame::NONE
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 16,
+                        top: 4,
+                        bottom: 16,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&user.username)
+                                    .strong()
+                                    .size(18.0)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "· {}",
+                                    presence_label(user.status, user.online)
+                                ))
+                                .size(12.0)
+                                .color(presence_color(user.status, user.online)),
+                            );
+                        });
+                        if !user.handle.is_empty() {
+                            ui.label(
+                                RichText::new(format!("@{}", user.handle))
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                        if !user.custom_status.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("💬 {}", user.custom_status))
+                                    .size(12.5)
+                                    .color(Color32::from_rgb(210, 214, 222)),
+                            );
+                        }
+
+                        ui.add_space(10.0);
+
+                        // Inner dark info box (Discord style)
+                        egui::Frame::NONE
+                            .fill(pal.user_bar)
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("HAKKIMDA")
+                                        .strong()
+                                        .size(10.5)
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.add_space(3.0);
+                                let bio_txt = if user.bio.trim().is_empty() {
+                                    "Henüz bir açıklama eklenmemiş."
+                                } else {
+                                    user.bio.as_str()
+                                };
+                                ui.label(RichText::new(bio_txt).size(12.5).color(TEXT_PRIMARY));
+
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(8.0);
+
+                                ui.label(
+                                    RichText::new("ÜYELİK TARİHLERİ")
+                                        .strong()
+                                        .size(10.5)
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.add_space(5.0);
+                                ui.columns(2, |cols| {
+                                    cols[0].label(
+                                        RichText::new("Rust Comm Katılma")
+                                            .size(10.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    let acc_dt = if user.account_created_at.is_empty() {
+                                        "23 Ara 2026"
+                                    } else {
+                                        user.account_created_at.as_str()
+                                    };
+                                    cols[0].label(
+                                        RichText::new(format!("📅 {acc_dt}"))
+                                            .strong()
+                                            .size(12.0)
+                                            .color(TEXT_PRIMARY),
+                                    );
+
+                                    cols[1].label(
+                                        RichText::new("Sunucuya Katılma")
+                                            .size(10.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    let srv_dt = if user.server_joined_at.is_empty() {
+                                        "Bugün"
+                                    } else {
+                                        user.server_joined_at.as_str()
+                                    };
+                                    cols[1].label(
+                                        RichText::new(format!("🏠 {srv_dt}"))
+                                            .strong()
+                                            .size(12.0)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                });
+
+                                if !is_self {
+                                    ui.add_space(10.0);
+                                    ui.separator();
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new("KULLANICI SES SEVİYESİ")
+                                            .strong()
+                                            .size(10.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    let mut g = self.voice.shared.get_user_gain(user.id) * 100.0;
+                                    if ui
+                                        .add(egui::Slider::new(&mut g, 0.0..=200.0).suffix("%"))
+                                        .changed()
+                                    {
+                                        self.voice.shared.set_user_gain(user.id, g / 100.0);
+                                    }
+                                }
+                            });
+                    });
+            });
+    }
+
+    fn render_full_settings(&mut self, ctx: &egui::Context, snap: &SharedNetState, pal: ThemePalette) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_settings = false;
+            return;
+        }
+
+        // Left Category Sidebar inside Full-Window Settings
+        egui::SidePanel::left("settings_nav_rail")
+            .exact_width(235.0)
+            .resizable(false)
+            .frame(egui::Frame::NONE.fill(pal.sidebar).inner_margin(Margin::symmetric(14, 18)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let mut nav_item = |ui: &mut egui::Ui, tab: SettingsTab, label: &str| {
+                        let active = self.settings_tab == tab;
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .size(13.5)
+                                .color(if active { Color32::WHITE } else { TEXT_PRIMARY }),
+                        )
+                        .fill(if active {
+                            ACCENT_BLURPLE
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .min_size(Vec2::new(ui.available_width(), 34.0));
+                        if ui.add(btn).clicked() {
+                            self.settings_tab = tab;
+                            if tab == SettingsTab::VoiceAndVideo {
+                                self.refresh_audio_devices();
+                            } else if matches!(
+                                tab,
+                                SettingsTab::ServerOverview
+                                    | SettingsTab::ServerChannels
+                                    | SettingsTab::ServerMembers
+                                    | SettingsTab::ServerConnection
+                            ) {
+                                self.server_cfg_draft = snap.server_config.clone();
+                            }
+                        }
+                    };
+
+                    ui.label(
+                        RichText::new("KULLANICI AYARLARI")
+                            .size(10.5)
+                            .strong()
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    nav_item(ui, SettingsTab::MyAccount, "👤  Hesabım");
+                    nav_item(ui, SettingsTab::ProfileCard, "🪪  Profil & PP (GIF/JPG)");
+
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    ui.label(
+                        RichText::new("UYGULAMA AYARLARI")
+                            .size(10.5)
+                            .strong()
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    nav_item(ui, SettingsTab::VoiceAndVideo, "🎤  Ses ve Cihazlar");
+                    nav_item(ui, SettingsTab::Appearance, "🎨  Görünüm & Ölçek");
+
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    ui.label(
+                        RichText::new("SUNUCU AYARLARI")
+                            .size(10.5)
+                            .strong()
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    nav_item(ui, SettingsTab::ServerOverview, "🏠  Genel Bakış");
+                    nav_item(ui, SettingsTab::ServerChannels, "📂  Kanallar");
+                    nav_item(ui, SettingsTab::ServerMembers, "👥  Üyeler");
+                    nav_item(ui, SettingsTab::ServerConnection, "🌐  Davet & Bağlantı");
+
+                    ui.add_space(18.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("← Sohbete Dön (ESC)")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(pal.input)
+                            .min_size(Vec2::new(ui.available_width(), 36.0)),
+                        )
+                        .clicked()
+                    {
+                        self.show_settings = false;
+                    }
+                });
+            });
+
+        // Main Full-Window Settings Content Area
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(pal.chat).inner_margin(Margin::symmetric(28, 20)))
+            .show(ctx, |ui| {
+                // Top Bar with Title + Close (ESC) pill
+                ui.horizontal(|ui| {
+                    let title = match self.settings_tab {
+                        SettingsTab::MyAccount => "Hesabım",
+                        SettingsTab::ProfileCard => "Profil, PP & Banner",
+                        SettingsTab::VoiceAndVideo => "Ses ve Cihaz Ayarları (48 kHz Stüdyo)",
+                        SettingsTab::Appearance => "Görünüm ve Çözünürlük Ölçeği",
+                        SettingsTab::ServerOverview => "Sunucu Genel Bakış",
+                        SettingsTab::ServerChannels => "Sunucu Kanal Yönetimi",
+                        SettingsTab::ServerMembers => "Sunucu Üyeleri",
+                        SettingsTab::ServerConnection => "Sunucu Bağlantısı & Davet",
+                    };
+                    ui.heading(RichText::new(title).strong().size(20.0).color(TEXT_PRIMARY));
+
+                    if let Some((ref msg, when)) = self.toast {
+                        if when.elapsed() < Duration::from_secs(3) {
+                            ui.add_space(12.0);
+                            ui.label(RichText::new(msg).size(12.5).color(ACCENT_GREEN));
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("✕  ESC").strong().size(12.5).color(TEXT_PRIMARY),
+                                )
+                                .fill(pal.input)
+                                .corner_radius(CornerRadius::same(18))
+                                .min_size(Vec2::new(76.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            self.show_settings = false;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(12.0);
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let content_w = ui.available_width().min(760.0);
+                        ui.set_max_width(content_w);
+
+                        let my_user = snap
+                            .users
+                            .iter()
+                            .find(|u| u.id == snap.my_user_id)
+                            .cloned()
+                            .unwrap_or_else(|| UserInfo {
+                                id: snap.my_user_id,
+                                handle: self.profile.handle.clone(),
+                                username: self.profile.username.clone(),
+                                color: self.profile.color,
+                                banner_color: self.profile.banner_color,
+                                bio: self.profile.bio.clone(),
+                                custom_status: self.profile.custom_status.clone(),
+                                status: self.profile.status,
+                                online: true,
+                                role: "Kurucu".to_string(),
+                                account_created_at: self.profile.account_created_at.clone(),
+                                server_joined_at: "Bugün".to_string(),
+                                avatar_b64: self.profile.avatar_b64.clone(),
+                                voice_channel_id: self.active_voice_channel,
+                                muted: false,
+                                deafened: false,
+                                speaking: false,
+                            });
+
+                        match self.settings_tab {
+                            SettingsTab::MyAccount => {
+                                self.render_discord_profile_card(
+                                    ui, ctx, &my_user, "me", true, pal,
+                                );
+                                ui.add_space(16.0);
+
+                                egui::Frame::NONE
+                                    .fill(pal.sidebar)
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::same(16))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new("HESAP BİLGİLERİ")
+                                                .strong()
+                                                .size(11.5)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Kullanıcı Etiketi:")
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("@{}", self.profile.handle))
+                                                    .strong(),
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new("Görünen İsim")
+                                                .size(11.5)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.add_sized(
+                                            Vec2::new(ui.available_width().min(420.0), 34.0),
+                                            egui::TextEdit::singleline(&mut self.profile.username),
+                                        );
+
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new("Çevrimiçi Durumu")
+                                                .size(11.5)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.horizontal_wrapped(|ui| {
+                                            for st in [
+                                                PresenceStatus::Online,
+                                                PresenceStatus::Idle,
+                                                PresenceStatus::Dnd,
+                                                PresenceStatus::Invisible,
+                                            ] {
+                                                ui.selectable_value(
+                                                    &mut self.profile.status,
+                                                    st,
+                                                    presence_label(st, true),
+                                                );
+                                            }
+                                        });
+
+                                        ui.add_space(12.0);
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Kaydet & Güncelle")
+                                                            .strong()
+                                                            .color(Color32::WHITE),
+                                                    )
+                                                    .fill(ACCENT_GREEN)
+                                                    .min_size(Vec2::new(150.0, 36.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.push_profile_to_server();
+                                                self.show_toast("Hesap bilgileri güncellendi!");
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new("Profil & PP Düzenle →")
+                                                        .min_size(Vec2::new(160.0, 36.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.settings_tab = SettingsTab::ProfileCard;
+                                            }
+                                        });
+                                    });
+                            }
+
+                            SettingsTab::ProfileCard => {
+                                ui.columns(2, |cols| {
+                                    // Left column: Editors
+                                    cols[0].label(
+                                        RichText::new("PROFİL RESMİ (JPG / PNG / HAREKETLİ GIF)")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(TEXT_MUTED),
+                                    );
+                                    cols[0].add_space(6.0);
+                                    cols[0].horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("🖼 PP Seç & Yükle")
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(ACCENT_BLURPLE)
+                                                .min_size(Vec2::new(145.0, 34.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.pick_avatar_file();
+                                        }
+                                        if self.profile.avatar_b64.is_some()
+                                            && ui
+                                                .add(
+                                                    egui::Button::new("PP Kaldır")
+                                                        .min_size(Vec2::new(90.0, 34.0)),
+                                                )
+                                                .clicked()
+                                        {
+                                            self.profile.avatar_b64 = None;
+                                            self.push_profile_to_server();
+                                            self.show_toast("Profil resmi kaldırıldı");
+                                        }
+                                    });
+
+                                    cols[0].add_space(12.0);
+                                    cols[0].label(
+                                        RichText::new("ÖZEL DURUM YAZISI")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(TEXT_MUTED),
+                                    );
+                                    cols[0].text_edit_singleline(&mut self.profile.custom_status);
+
+                                    cols[0].add_space(10.0);
+                                    cols[0].label(
+                                        RichText::new("HAKKIMDA (BİO)")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(TEXT_MUTED),
+                                    );
+                                    cols[0].add(
+                                        egui::TextEdit::multiline(&mut self.profile.bio)
+                                            .desired_rows(3),
+                                    );
+
+                                    cols[0].add_space(10.0);
+                                    cols[0].label(
+                                        RichText::new("BANNER RENGİ")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(TEXT_MUTED),
+                                    );
+                                    cols[0].horizontal_wrapped(|ui| {
+                                        for &c in PRESET_COLORS {
+                                            let sel = self.profile.banner_color == c;
+                                            let b = egui::Button::new("")
+                                                .fill(Color32::from_rgb(c[0], c[1], c[2]))
+                                                .stroke(if sel {
+                                                    Stroke::new(2.0_f32, Color32::WHITE)
+                                                } else {
+                                                    Stroke::NONE
+                                                })
+                                                .corner_radius(CornerRadius::same(8))
+                                                .min_size(Vec2::new(28.0, 22.0));
+                                            if ui.add(b).clicked() {
+                                                self.profile.banner_color = c;
+                                            }
+                                        }
+                                    });
+
+                                    cols[0].add_space(10.0);
+                                    cols[0].label(
+                                        RichText::new("VARSAYILAN AVATAR RENGİ")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(TEXT_MUTED),
+                                    );
+                                    cols[0].horizontal_wrapped(|ui| {
+                                        for &c in PRESET_COLORS {
+                                            let sel = self.profile.color == c;
+                                            let b = egui::Button::new("")
+                                                .fill(Color32::from_rgb(c[0], c[1], c[2]))
+                                                .stroke(if sel {
+                                                    Stroke::new(2.0_f32, Color32::WHITE)
+                                                } else {
+                                                    Stroke::NONE
+                                                })
+                                                .corner_radius(CornerRadius::same(13))
+                                                .min_size(Vec2::splat(26.0));
+                                            if ui.add(b).clicked() {
+                                                self.profile.color = c;
+                                            }
+                                        }
+                                    });
+
+                                    cols[0].add_space(14.0);
+                                    if cols[0]
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Profili Kaydet")
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(ACCENT_GREEN)
+                                            .min_size(Vec2::new(160.0, 36.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.push_profile_to_server();
+                                        self.show_toast("Profil kartı güncellendi!");
+                                    }
+
+                                    // Right column: Live Discord Card Preview
+                                    cols[1].label(
+                                        RichText::new("CANLI PROFİL KARTI ÖNİZLEMESİ")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(TEXT_MUTED),
+                                    );
+                                    cols[1].add_space(6.0);
+                                    let preview_user = UserInfo {
+                                        username: self.profile.username.clone(),
+                                        color: self.profile.color,
+                                        banner_color: self.profile.banner_color,
+                                        bio: self.profile.bio.clone(),
+                                        custom_status: self.profile.custom_status.clone(),
+                                        status: self.profile.status,
+                                        avatar_b64: self.profile.avatar_b64.clone(),
+                                        ..my_user
+                                    };
+                                    self.render_discord_profile_card(
+                                        &mut cols[1],
+                                        ctx,
+                                        &preview_user,
+                                        "me",
+                                        true,
+                                        pal,
+                                    );
+                                });
+                            }
+
+                            SettingsTab::VoiceAndVideo => {
+                                egui::Frame::NONE
+                                    .fill(pal.sidebar)
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::same(16))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("SES CİHAZLARI (48 kHz 16-bit Stüdyo PCM)")
+                                                    .strong()
+                                                    .size(12.0)
+                                                    .color(ACCENT_GREEN),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui.button("🔄 Cihazları Yenile").clicked() {
+                                                        self.refresh_audio_devices();
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(10.0);
+
+                                        let mut dev_changed = false;
+                                        let combo_w = (ui.available_width() - 20.0).clamp(240.0, 520.0);
+
+                                        ui.label(
+                                            RichText::new("GİRİŞ CİHAZI (MİKROFON)")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        let cur_in = self
+                                            .profile
+                                            .input_device
+                                            .as_deref()
+                                            .unwrap_or("Varsayılan Sistem Mikrofonu");
+                                        egui::ComboBox::from_id_salt("rc_in_picker")
+                                            .width(combo_w)
+                                            .selected_text(cur_in)
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.profile.input_device.is_none(),
+                                                        "Varsayılan Sistem Mikrofonu",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.profile.input_device = None;
+                                                    dev_changed = true;
+                                                }
+                                                for name in &self.input_devices {
+                                                    let sel = self.profile.input_device.as_deref()
+                                                        == Some(name.as_str());
+                                                    if ui.selectable_label(sel, name).clicked() {
+                                                        self.profile.input_device =
+                                                            Some(name.clone());
+                                                        dev_changed = true;
+                                                    }
+                                                }
+                                            });
+
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new("ÇIKIŞ CİHAZI (KULAKLIK / HOPARLÖR)")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        let cur_out = self
+                                            .profile
+                                            .output_device
+                                            .as_deref()
+                                            .unwrap_or("Varsayılan Sistem Çıkışı");
+                                        egui::ComboBox::from_id_salt("rc_out_picker")
+                                            .width(combo_w)
+                                            .selected_text(cur_out)
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.profile.output_device.is_none(),
+                                                        "Varsayılan Sistem Çıkışı",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.profile.output_device = None;
+                                                    dev_changed = true;
+                                                }
+                                                for name in &self.output_devices {
+                                                    let sel = self.profile.output_device.as_deref()
+                                                        == Some(name.as_str());
+                                                    if ui.selectable_label(sel, name).clicked() {
+                                                        self.profile.output_device =
+                                                            Some(name.clone());
+                                                        dev_changed = true;
+                                                    }
+                                                }
+                                            });
+
+                                        if dev_changed {
+                                            self.profile.save();
+                                            self.voice.restart_with_devices(
+                                                self.profile.input_device.clone(),
+                                                self.profile.output_device.clone(),
+                                            );
+                                            self.show_toast("Ses cihazı anında değiştirildi!");
+                                        }
+
+                                        ui.add_space(14.0);
+                                        let mut in_gain = self.profile.input_gain * 100.0;
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut in_gain, 0.0..=250.0)
+                                                    .text("Mikrofon Ses Düzeyi %"),
+                                            )
+                                            .changed()
+                                        {
+                                            self.profile.input_gain = in_gain / 100.0;
+                                            self.voice
+                                                .shared
+                                                .set_input_gain(self.profile.input_gain);
+                                            self.profile.save();
+                                        }
+
+                                        let mut out_gain = self.profile.output_gain * 100.0;
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut out_gain, 0.0..=200.0)
+                                                    .text("Çıkış (Kulaklık) Ses Düzeyi %"),
+                                            )
+                                            .changed()
+                                        {
+                                            self.profile.output_gain = out_gain / 100.0;
+                                            self.voice
+                                                .shared
+                                                .set_output_gain(self.profile.output_gain);
+                                            self.profile.save();
+                                        }
+
+                                        let mut vad = self.profile.vad_threshold * 1000.0;
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut vad, 2.0..=150.0)
+                                                    .text("Giriş Hassasiyeti / Gürültü Kapısı"),
+                                            )
+                                            .changed()
+                                        {
+                                            self.profile.vad_threshold = vad / 1000.0;
+                                            self.voice
+                                                .shared
+                                                .set_vad_threshold(self.profile.vad_threshold);
+                                            self.profile.save();
+                                        }
+
+                                        ui.add_space(6.0);
+                                        if ui
+                                            .checkbox(
+                                                &mut self.profile.noise_filter,
+                                                "Cızırtı & Dip Gürültü Filtresi (85 Hz High-Pass + Soft Limiter)",
+                                            )
+                                            .changed()
+                                        {
+                                            self.voice
+                                                .shared
+                                                .noise_filter
+                                                .store(self.profile.noise_filter, Ordering::Relaxed);
+                                            self.profile.save();
+                                        }
+
+                                        ui.add_space(14.0);
+                                        ui.label(
+                                            RichText::new("MİKROFON TESTİ")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        let testing =
+                                            self.voice.shared.loopback.load(Ordering::Relaxed)
+                                                || self.voice.is_local_test_only();
+                                        let btn_txt = if testing {
+                                            "⏹ Testi Durdur"
+                                        } else {
+                                            "🎤 Kontrol Edelim (Kendini Dinle)"
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(btn_txt)
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(if testing {
+                                                    ACCENT_RED
+                                                } else {
+                                                    ACCENT_BLURPLE
+                                                })
+                                                .min_size(Vec2::new(230.0, 36.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            if testing {
+                                                self.voice
+                                                    .shared
+                                                    .loopback
+                                                    .store(false, Ordering::Relaxed);
+                                                if self.voice.is_local_test_only() {
+                                                    self.voice.stop();
+                                                }
+                                            } else {
+                                                self.voice
+                                                    .shared
+                                                    .loopback
+                                                    .store(true, Ordering::Relaxed);
+                                                if !self.voice.shared.running.load(Ordering::Relaxed)
+                                                {
+                                                    self.voice.start_local_test(
+                                                        self.profile.input_device.clone(),
+                                                        self.profile.output_device.clone(),
+                                                    );
+                                                }
+                                            }
+                                        }
+
+                                        ui.add_space(8.0);
+                                        let lvl = self.voice.shared.mic_level();
+                                        let (bar_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(combo_w, 12.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            bar_rect,
+                                            CornerRadius::same(6),
+                                            pal.input,
+                                        );
+                                        let fill = egui::Rect::from_min_size(
+                                            bar_rect.min,
+                                            Vec2::new(bar_rect.width() * lvl, bar_rect.height()),
+                                        );
+                                        ui.painter().rect_filled(
+                                            fill,
+                                            CornerRadius::same(6),
+                                            ACCENT_GREEN,
+                                        );
+                                    });
+                            }
+
+                            SettingsTab::Appearance => {
+                                egui::Frame::NONE
+                                    .fill(pal.sidebar)
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::same(16))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new("RENK TEMASI")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (th, label) in [
+                                                (AppTheme::DiscordDark, "Discord Koyu"),
+                                                (AppTheme::OledBlack, "OLED Tam Siyah"),
+                                                (AppTheme::MidnightPurple, "Gece Moru"),
+                                            ] {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.profile.theme == th,
+                                                        label,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.profile.theme = th;
+                                                    self.profile.save();
+                                                }
+                                            }
+                                        });
+
+                                        ui.add_space(16.0);
+                                        ui.label(
+                                            RichText::new("ARAYÜZ ÖLÇEĞİ (ÇÖZÜNÜRLÜK SIĞDIRMA)")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            for (sc, label) in [
+                                                (0.90_f32, "%90 Kompakt"),
+                                                (1.00_f32, "%100 Normal"),
+                                                (1.10_f32, "%110 Büyük"),
+                                                (1.20_f32, "%120 Geniş"),
+                                            ] {
+                                                let active =
+                                                    (self.profile.ui_scale - sc).abs() < 0.03;
+                                                if ui.selectable_label(active, label).clicked() {
+                                                    self.profile.ui_scale = sc;
+                                                    self.profile.save();
+                                                }
+                                            }
+                                        });
+
+                                        ui.add_space(12.0);
+                                        if ui
+                                            .checkbox(
+                                                &mut self.profile.compact_messages,
+                                                "Kompakt sohbet mesaj görünümü",
+                                            )
+                                            .changed()
+                                        {
+                                            self.profile.save();
+                                        }
+                                    });
+                            }
+
+                            SettingsTab::ServerOverview => {
+                                egui::Frame::NONE
+                                    .fill(pal.sidebar)
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::same(16))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new("SUNUCU KİMLİĞİ")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.label("Sunucu Adı");
+                                        ui.text_edit_singleline(&mut self.server_cfg_draft.name);
+
+                                        ui.add_space(8.0);
+                                        ui.label("Sunucu Açıklaması");
+                                        ui.add(
+                                            egui::TextEdit::multiline(
+                                                &mut self.server_cfg_draft.description,
+                                            )
+                                            .desired_rows(2),
+                                        );
+
+                                        ui.add_space(10.0);
+                                        ui.label("Sunucu İkon Rengi");
+                                        ui.horizontal_wrapped(|ui| {
+                                            for &c in PRESET_COLORS {
+                                                let sel = self.server_cfg_draft.icon_color == c;
+                                                let b = egui::Button::new("")
+                                                    .fill(Color32::from_rgb(c[0], c[1], c[2]))
+                                                    .stroke(if sel {
+                                                        Stroke::new(2.0_f32, Color32::WHITE)
+                                                    } else {
+                                                        Stroke::NONE
+                                                    })
+                                                    .corner_radius(CornerRadius::same(8))
+                                                    .min_size(Vec2::splat(26.0));
+                                                if ui.add(b).clicked() {
+                                                    self.server_cfg_draft.icon_color = c;
+                                                }
+                                            }
+                                        });
+
+                                        ui.add_space(12.0);
+                                        ui.separator();
+                                        ui.add_space(8.0);
+
+                                        ui.checkbox(
+                                            &mut self.server_cfg_draft.welcome_messages,
+                                            "Yeni katılan üyeler için otomatik hoş geldin mesajı gönder",
+                                        );
+
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label("AFK Zaman Aşımı (dakika):");
+                                            ui.add(egui::Slider::new(
+                                                &mut self.server_cfg_draft.afk_timeout_mins,
+                                                1..=60,
+                                            ));
+                                        });
+
+                                        ui.add_space(14.0);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Sunucu Ayarlarını Kaydet")
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(ACCENT_GREEN)
+                                                .min_size(Vec2::new(190.0, 36.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.net.send(ClientPacket::UpdateServerConfig {
+                                                config: self.server_cfg_draft.clone(),
+                                            });
+                                            self.show_toast("Sunucu ayarları kaydedildi!");
+                                        }
+                                    });
+                            }
+
+                            SettingsTab::ServerChannels => {
+                                // Create New Channel Box
+                                egui::Frame::NONE
+                                    .fill(pal.sidebar)
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::same(14))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new("YENİ KANAL OLUŞTUR")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            ui.selectable_value(
+                                                &mut self.new_channel_kind,
+                                                ChannelKind::Text,
+                                                "# Metin Kanalı",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.new_channel_kind,
+                                                ChannelKind::Voice,
+                                                "🔊 Ses Kanalı",
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label("Kanal Adı:");
+                                            ui.text_edit_singleline(&mut self.new_channel_name);
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label("Konu / Açıklama:");
+                                            ui.text_edit_singleline(&mut self.new_channel_topic);
+                                        });
+                                        if self.new_channel_kind == ChannelKind::Voice {
+                                            ui.horizontal(|ui| {
+                                                ui.label("Kişi Limiti (0 = Sınırsız):");
+                                                ui.add(egui::Slider::new(
+                                                    &mut self.new_channel_limit,
+                                                    0..=50,
+                                                ));
+                                            });
+                                        }
+                                        ui.add_space(6.0);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("+ Kanal Ekle")
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(ACCENT_BLURPLE),
+                                            )
+                                            .clicked()
+                                            && !self.new_channel_name.trim().is_empty()
+                                        {
+                                            let name = std::mem::take(&mut self.new_channel_name);
+                                            let topic = std::mem::take(&mut self.new_channel_topic);
+                                            self.net.send(ClientPacket::CreateChannel {
+                                                name,
+                                                kind: self.new_channel_kind,
+                                                topic,
+                                                user_limit: self.new_channel_limit,
+                                            });
+                                            self.new_channel_limit = 0;
+                                            self.show_toast("Yeni kanal oluşturuldu!");
+                                        }
+                                    });
+
+                                ui.add_space(14.0);
+                                ui.label(
+                                    RichText::new("MEVCUT KANALLAR")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.add_space(6.0);
+
+                                for ch in &snap.channels {
+                                    egui::Frame::NONE
+                                        .fill(pal.sidebar)
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(Margin::symmetric(12, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                let icon = if ch.kind == ChannelKind::Text {
+                                                    "#"
+                                                } else {
+                                                    "🔊"
+                                                };
+                                                ui.label(
+                                                    RichText::new(format!("{icon} {}", ch.name))
+                                                        .strong()
+                                                        .size(13.5),
+                                                );
+                                                if ch.kind == ChannelKind::Voice && ch.user_limit > 0
+                                                {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "(Limit: {})",
+                                                            ch.user_limit
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(TEXT_MUTED),
+                                                    );
+                                                }
+                                                if !ch.topic.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(format!("— {}", ch.topic))
+                                                            .size(11.5)
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new("Sil")
+                                                                        .size(11.5)
+                                                                        .color(Color32::WHITE),
+                                                                )
+                                                                .fill(ACCENT_RED),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.net.send(
+                                                                ClientPacket::DeleteChannel {
+                                                                    channel_id: ch.id,
+                                                                },
+                                                            );
+                                                        }
+                                                        if ui.small_button("Düzenle").clicked() {
+                                                            self.editing_channel_id = Some(ch.id);
+                                                            self.edit_ch_name = ch.name.clone();
+                                                            self.edit_ch_topic = ch.topic.clone();
+                                                            self.edit_ch_limit = ch.user_limit;
+                                                        }
+                                                        if ui.small_button("↓").clicked() {
+                                                            self.net.send(
+                                                                ClientPacket::MoveChannel {
+                                                                    channel_id: ch.id,
+                                                                    delta: 1,
+                                                                },
+                                                            );
+                                                        }
+                                                        if ui.small_button("↑").clicked() {
+                                                            self.net.send(
+                                                                ClientPacket::MoveChannel {
+                                                                    channel_id: ch.id,
+                                                                    delta: -1,
+                                                                },
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            });
+
+                                            if self.editing_channel_id == Some(ch.id) {
+                                                ui.add_space(6.0);
+                                                ui.separator();
+                                                ui.horizontal(|ui| {
+                                                    ui.label("Ad:");
+                                                    ui.text_edit_singleline(&mut self.edit_ch_name);
+                                                    ui.label("Konu:");
+                                                    ui.text_edit_singleline(
+                                                        &mut self.edit_ch_topic,
+                                                    );
+                                                });
+                                                if ch.kind == ChannelKind::Voice {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Limit:");
+                                                        ui.add(egui::Slider::new(
+                                                            &mut self.edit_ch_limit,
+                                                            0..=50,
+                                                        ));
+                                                    });
+                                                }
+                                                ui.horizontal(|ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("Kaydet")
+                                                                    .color(Color32::WHITE),
+                                                            )
+                                                            .fill(ACCENT_GREEN),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.net.send(
+                                                            ClientPacket::UpdateChannel {
+                                                                channel_id: ch.id,
+                                                                name: self.edit_ch_name.clone(),
+                                                                topic: self.edit_ch_topic.clone(),
+                                                                user_limit: self.edit_ch_limit,
+                                                            },
+                                                        );
+                                                        self.editing_channel_id = None;
+                                                    }
+                                                    if ui.button("İptal").clicked() {
+                                                        self.editing_channel_id = None;
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    ui.add_space(6.0);
+                                }
+                            }
+
+                            SettingsTab::ServerMembers => {
+                                ui.horizontal(|ui| {
+                                    ui.label("Üye Ara:");
+                                    ui.text_edit_singleline(&mut self.member_search);
+                                });
+                                ui.add_space(10.0);
+                                let q = self.member_search.trim().to_lowercase();
+                                let filtered: Vec<UserInfo> = snap
+                                    .users
+                                    .iter()
+                                    .filter(|u| {
+                                        q.is_empty()
+                                            || u.username.to_lowercase().contains(&q)
+                                            || u.handle.to_lowercase().contains(&q)
+                                    })
+                                    .cloned()
+                                    .collect();
+
+                                for u in filtered {
+                                    egui::Frame::NONE
+                                        .fill(pal.sidebar)
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(Margin::symmetric(12, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                let key = format!("u-{}", u.id);
+                                                self.draw_user_avatar(
+                                                    ui,
+                                                    ctx,
+                                                    &key,
+                                                    &u.username,
+                                                    u.color,
+                                                    u.avatar_b64.as_deref(),
+                                                    34.0,
+                                                    u.speaking,
+                                                    Some((u.status, u.online)),
+                                                    !u.online,
+                                                    pal.sidebar,
+                                                );
+                                                ui.vertical(|ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(&u.username)
+                                                                .strong()
+                                                                .size(13.5),
+                                                        );
+                                                        if !u.role.is_empty() {
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "[{}]",
+                                                                    u.role
+                                                                ))
+                                                                .size(11.0)
+                                                                .color(ACCENT_BLURPLE),
+                                                            );
+                                                        }
+                                                    });
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "@{} · Sunucuya katılma: {}",
+                                                            u.handle,
+                                                            if u.server_joined_at.is_empty() {
+                                                                "Bugün"
+                                                            } else {
+                                                                &u.server_joined_at
+                                                            }
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(TEXT_MUTED),
+                                                    );
+                                                });
+                                            });
+                                        });
+                                    ui.add_space(6.0);
+                                }
+                            }
+
+                            SettingsTab::ServerConnection => {
+                                egui::Frame::NONE
+                                    .fill(pal.sidebar)
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::same(16))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new("SUNUCUYA BAĞLAN (IP:PORT)")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add_sized(
+                                                Vec2::new(260.0, 34.0),
+                                                egui::TextEdit::singleline(
+                                                    &mut self.profile.server_host,
+                                                ),
+                                            );
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Bağlan")
+                                                            .strong()
+                                                            .color(Color32::WHITE),
+                                                    )
+                                                    .fill(ACCENT_BLURPLE)
+                                                    .min_size(Vec2::new(90.0, 34.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.profile.save();
+                                                self.connect_now();
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new("Yerel Sunucu Başlat")
+                                                        .min_size(Vec2::new(145.0, 34.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.net.start_local_server(
+                                                    self.server_cfg_draft.name.clone(),
+                                                );
+                                                self.profile.server_host = format!(
+                                                    "127.0.0.1:{}",
+                                                    rc_proto::DEFAULT_TCP_PORT
+                                                );
+                                                self.profile.save();
+                                                self.connect_now();
+                                            }
+                                        });
+
+                                        ui.add_space(12.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Durum: {} {}",
+                                                snap.status,
+                                                snap.ping_ms
+                                                    .map(|m| format!("({m} ms)"))
+                                                    .unwrap_or_default()
+                                            ))
+                                            .size(12.5)
+                                            .color(if snap.connected {
+                                                ACCENT_GREEN
+                                            } else {
+                                                TEXT_MUTED
+                                            }),
+                                        );
+                                    });
+                            }
+                        }
+                    });
+            });
     }
 }
 
@@ -350,6 +1844,10 @@ impl eframe::App for RustCommApp {
             apply_theme(ctx, self.profile.theme);
             self.applied_theme = self.profile.theme;
         }
+        if (self.applied_scale - self.profile.ui_scale).abs() > 0.01 {
+            ctx.set_pixels_per_point(self.profile.ui_scale);
+            self.applied_scale = self.profile.ui_scale;
+        }
         let pal = palette_for(self.profile.theme);
 
         if let Some(when) = self.auto_connect_pending {
@@ -372,10 +1870,17 @@ impl eframe::App for RustCommApp {
         }
         self.sync_voice_flags(snap.connected);
 
-        // Repaint fast when voice active or animated GIF present
-        let fast_repaint = self.voice.shared.running.load(Ordering::Relaxed)
-            || self.avatars.has_animated();
+        let fast_repaint =
+            self.voice.shared.running.load(Ordering::Relaxed) || self.avatars.has_animated();
         ctx.request_repaint_after(Duration::from_millis(if fast_repaint { 33 } else { 150 }));
+
+        // FULL-WINDOW SETTINGS VIEW (fills entire window cleanly like Discord!)
+        if self.show_settings {
+            self.render_full_settings(ctx, &snap, pal);
+            return;
+        }
+
+        let srv_col = snap.server_config.icon_color;
 
         // 1. Far-left Server Rail
         egui::SidePanel::left("server_rail")
@@ -384,17 +1889,30 @@ impl eframe::App for RustCommApp {
             .frame(egui::Frame::NONE.fill(pal.rail).inner_margin(Margin::symmetric(8, 12)))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
+                    let initials: String = snap
+                        .server_config
+                        .name
+                        .split_whitespace()
+                        .filter_map(|w| w.chars().next())
+                        .take(2)
+                        .collect();
+                    let badge = if initials.is_empty() {
+                        "RC".to_string()
+                    } else {
+                        initials.to_uppercase()
+                    };
                     let logo_btn = egui::Button::new(
-                        RichText::new("RC").strong().size(17.0).color(Color32::WHITE),
+                        RichText::new(badge).strong().size(16.0).color(Color32::WHITE),
                     )
-                    .fill(ACCENT_BLURPLE)
+                    .fill(Color32::from_rgb(srv_col[0], srv_col[1], srv_col[2]))
                     .corner_radius(CornerRadius::same(16))
                     .min_size(Vec2::splat(44.0));
-                    if ui.add(logo_btn).on_hover_text("Sunucu Ayarları").clicked() {
-                        self.server_name_draft = snap.server_name.clone();
-                        self.server_desc_draft = snap.server_description.clone();
-                        self.settings_tab = SettingsTab::Server;
-                        self.show_settings = true;
+                    if ui
+                        .add(logo_btn)
+                        .on_hover_text("Sunucu Ayarları")
+                        .clicked()
+                    {
+                        self.open_settings(SettingsTab::ServerOverview, &snap);
                     }
 
                     ui.add_space(10.0);
@@ -423,7 +1941,7 @@ impl eframe::App for RustCommApp {
                         .on_hover_text("Yeni kanal oluştur")
                         .clicked()
                     {
-                        self.show_new_channel = true;
+                        self.show_new_channel_modal = true;
                     }
 
                     ui.add_space(8.0);
@@ -434,24 +1952,20 @@ impl eframe::App for RustCommApp {
                                 .corner_radius(CornerRadius::same(22))
                                 .min_size(Vec2::splat(42.0)),
                         )
-                        .on_hover_text("Kullanıcı, Ses ve Sunucu Ayarları")
+                        .on_hover_text("Ayarlar")
                         .clicked()
                     {
-                        self.refresh_audio_devices();
-                        self.server_name_draft = snap.server_name.clone();
-                        self.server_desc_draft = snap.server_description.clone();
-                        self.show_settings = !self.show_settings;
+                        self.open_settings(SettingsTab::MyAccount, &snap);
                     }
                 });
             });
 
         // 2. Left Channels & Voice Sidebar
         egui::SidePanel::left("channels_sidebar")
-            .exact_width(250.0)
+            .exact_width(248.0)
             .resizable(false)
             .frame(egui::Frame::NONE.fill(pal.sidebar))
             .show(ctx, |ui| {
-                // Clickable Server Header -> opens Server Settings
                 egui::Frame::NONE
                     .fill(pal.sidebar)
                     .inner_margin(Margin::symmetric(14, 12))
@@ -459,18 +1973,15 @@ impl eframe::App for RustCommApp {
                         ui.horizontal(|ui| {
                             let hdr = ui.add(
                                 egui::Label::new(
-                                    RichText::new(&snap.server_name)
+                                    RichText::new(&snap.server_config.name)
                                         .strong()
                                         .size(15.0)
                                         .color(TEXT_PRIMARY),
                                 )
                                 .sense(egui::Sense::click()),
                             );
-                            if hdr.on_hover_text("Sunucu ayarlarını aç").clicked() {
-                                self.server_name_draft = snap.server_name.clone();
-                                self.server_desc_draft = snap.server_description.clone();
-                                self.settings_tab = SettingsTab::Server;
-                                self.show_settings = true;
+                            if hdr.on_hover_text("Sunucu Ayarları").clicked() {
+                                self.open_settings(SettingsTab::ServerOverview, &snap);
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui
@@ -481,19 +1992,14 @@ impl eframe::App for RustCommApp {
                                     .on_hover_text("Sunucu Ayarları")
                                     .clicked()
                                 {
-                                    self.server_name_draft = snap.server_name.clone();
-                                    self.server_desc_draft = snap.server_description.clone();
-                                    self.settings_tab = SettingsTab::Server;
-                                    self.show_settings = true;
+                                    self.open_settings(SettingsTab::ServerOverview, &snap);
                                 }
                             });
                         });
-                        if !snap.server_description.is_empty() {
-                            ui.label(
-                                RichText::new(&snap.server_description)
-                                    .size(10.5)
-                                    .color(TEXT_MUTED),
-                            );
+                        if !snap.server_config.description.is_empty() {
+                            let short_d: String =
+                                snap.server_config.description.chars().take(34).collect();
+                            ui.label(RichText::new(short_d).size(10.5).color(TEXT_MUTED));
                         }
                     });
                 ui.separator();
@@ -524,9 +2030,9 @@ impl eframe::App for RustCommApp {
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
                                             ui.label(
-                                                RichText::new("Ses Bağlandı")
+                                                RichText::new("Ses Bağlandı · 48kHz")
                                                     .strong()
-                                                    .size(12.0)
+                                                    .size(11.5)
                                                     .color(ACCENT_GREEN),
                                             );
                                             ui.label(
@@ -586,7 +2092,6 @@ impl eframe::App for RustCommApp {
                                 });
                         }
 
-                        // User Control Bar (Avatar + Name + Mute / Deafen / Settings)
                         egui::Frame::NONE
                             .fill(pal.user_bar)
                             .inner_margin(Margin::symmetric(10, 8))
@@ -607,7 +2112,9 @@ impl eframe::App for RustCommApp {
                                         my_av.as_deref(),
                                         32.0,
                                         speaking,
-                                        Some(my_st),
+                                        Some((my_st, snap.connected)),
+                                        false,
+                                        pal.user_bar,
                                     );
                                     let name_col = ui.vertical(|ui| {
                                         let r = ui.add(
@@ -620,15 +2127,20 @@ impl eframe::App for RustCommApp {
                                             .sense(egui::Sense::click()),
                                         );
                                         ui.label(
-                                            RichText::new(presence_label(self.profile.status))
-                                                .size(10.0)
-                                                .color(presence_color(self.profile.status)),
+                                            RichText::new(presence_label(
+                                                self.profile.status,
+                                                snap.connected,
+                                            ))
+                                            .size(10.0)
+                                            .color(presence_color(
+                                                self.profile.status,
+                                                snap.connected,
+                                            )),
                                         );
                                         r
                                     });
-                                    if name_col.inner.on_hover_text("Profili düzenle").clicked() {
-                                        self.settings_tab = SettingsTab::Profile;
-                                        self.show_settings = true;
+                                    if name_col.inner.on_hover_text("Profili aç").clicked() {
+                                        self.open_settings(SettingsTab::MyAccount, &snap);
                                     }
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -639,12 +2151,10 @@ impl eframe::App for RustCommApp {
                                                         .fill(pal.input)
                                                         .min_size(Vec2::splat(26.0)),
                                                 )
-                                                .on_hover_text("Kullanıcı & Ses Ayarları")
+                                                .on_hover_text("Ayarlar")
                                                 .clicked()
                                             {
-                                                self.refresh_audio_devices();
-                                                self.settings_tab = SettingsTab::Voice;
-                                                self.show_settings = true;
+                                                self.open_settings(SettingsTab::VoiceAndVideo, &snap);
                                             }
                                             let deaf =
                                                 self.voice.shared.deafened.load(Ordering::Relaxed);
@@ -657,11 +2167,6 @@ impl eframe::App for RustCommApp {
                                                     .fill(if deaf { ACCENT_RED } else { pal.input })
                                                     .min_size(Vec2::splat(26.0)),
                                                 )
-                                                .on_hover_text(if deaf {
-                                                    "Sağırlaştırmayı Kapat"
-                                                } else {
-                                                    "Sağırlaştır"
-                                                })
                                                 .clicked()
                                             {
                                                 let next = !deaf;
@@ -687,11 +2192,6 @@ impl eframe::App for RustCommApp {
                                                     .fill(if muted { ACCENT_RED } else { pal.input })
                                                     .min_size(Vec2::splat(26.0)),
                                                 )
-                                                .on_hover_text(if muted {
-                                                    "Mikrofonu Aç"
-                                                } else {
-                                                    "Mikrofonu Sustur"
-                                                })
                                                 .clicked()
                                             {
                                                 self.voice
@@ -705,7 +2205,7 @@ impl eframe::App for RustCommApp {
                             });
                     });
 
-                // Scrollable Channel List
+                // Channels List
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -724,7 +2224,7 @@ impl eframe::App for RustCommApp {
                                         |ui| {
                                             if ui.small_button("+").clicked() {
                                                 self.new_channel_kind = ChannelKind::Text;
-                                                self.show_new_channel = true;
+                                                self.show_new_channel_modal = true;
                                             }
                                         },
                                     );
@@ -765,7 +2265,7 @@ impl eframe::App for RustCommApp {
                                         |ui| {
                                             if ui.small_button("+").clicked() {
                                                 self.new_channel_kind = ChannelKind::Voice;
-                                                self.show_new_channel = true;
+                                                self.show_new_channel_modal = true;
                                             }
                                         },
                                     );
@@ -777,8 +2277,24 @@ impl eframe::App for RustCommApp {
                                     .filter(|c| c.kind == ChannelKind::Voice)
                                 {
                                     let joined = self.active_voice_channel == Some(ch.id);
+                                    let voice_users: Vec<UserInfo> = snap
+                                        .users
+                                        .iter()
+                                        .filter(|u| u.voice_channel_id == Some(ch.id))
+                                        .cloned()
+                                        .collect();
+                                    let title = if ch.user_limit > 0 {
+                                        format!(
+                                            "🔊  {}  ({}/{})",
+                                            ch.name,
+                                            voice_users.len(),
+                                            ch.user_limit
+                                        )
+                                    } else {
+                                        format!("🔊  {}", ch.name)
+                                    };
                                     let btn = egui::Button::new(
-                                        RichText::new(format!("🔊  {}", ch.name))
+                                        RichText::new(title)
                                             .size(13.5)
                                             .color(if joined { ACCENT_GREEN } else { TEXT_MUTED }),
                                     )
@@ -796,12 +2312,6 @@ impl eframe::App for RustCommApp {
                                         }
                                     }
 
-                                    let voice_users: Vec<UserInfo> = snap
-                                        .users
-                                        .iter()
-                                        .filter(|u| u.voice_channel_id == Some(ch.id))
-                                        .cloned()
-                                        .collect();
                                     for u in voice_users {
                                         ui.horizontal(|ui| {
                                             ui.add_space(16.0);
@@ -816,6 +2326,8 @@ impl eframe::App for RustCommApp {
                                                 22.0,
                                                 u.speaking,
                                                 None,
+                                                false,
+                                                pal.sidebar,
                                             );
                                             let label_text = if u.deafened {
                                                 format!("{} 🔇", u.username)
@@ -869,83 +2381,149 @@ impl eframe::App for RustCommApp {
                     });
             });
 
-        // 3. Right Online Members Panel
+        // 3. Right Members Roster — Discord-style ONLINE & OFFLINE sections!
         egui::SidePanel::right("members_panel")
-            .exact_width(215.0)
+            .exact_width(225.0)
             .resizable(false)
             .frame(egui::Frame::NONE.fill(pal.sidebar).inner_margin(Margin::symmetric(12, 12)))
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(format!("ÇEVRİMİÇİ — {}", snap.users.len()))
-                        .size(11.0)
-                        .strong()
-                        .color(TEXT_MUTED),
-                );
-                ui.add_space(8.0);
-                let users_clone = snap.users.clone();
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for u in users_clone {
-                        let row = ui.horizontal(|ui| {
-                            let key = format!("u-{}", u.id);
-                            self.draw_user_avatar(
-                                ui,
-                                ctx,
-                                &key,
-                                &u.username,
-                                u.color,
-                                u.avatar_b64.as_deref(),
-                                30.0,
-                                u.speaking,
-                                Some(u.status),
-                            );
-                            ui.vertical(|ui| {
-                                let nm = ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&u.username)
-                                            .strong()
-                                            .size(13.0)
-                                            .color(TEXT_PRIMARY),
-                                    )
-                                    .sense(egui::Sense::click()),
+                let online_users: Vec<UserInfo> =
+                    snap.users.iter().filter(|u| u.online).cloned().collect();
+                let offline_users: Vec<UserInfo> =
+                    snap.users.iter().filter(|u| !u.online).cloned().collect();
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("ÇEVRİMİÇİ — {}", online_users.len()))
+                                .size(11.0)
+                                .strong()
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(6.0);
+                        for u in online_users {
+                            let row = ui.horizontal(|ui| {
+                                let key = format!("u-{}", u.id);
+                                self.draw_user_avatar(
+                                    ui,
+                                    ctx,
+                                    &key,
+                                    &u.username,
+                                    u.color,
+                                    u.avatar_b64.as_deref(),
+                                    32.0,
+                                    u.speaking,
+                                    Some((u.status, true)),
+                                    false,
+                                    pal.sidebar,
                                 );
-                                if let Some(vc) = u.voice_channel_id {
-                                    let cname = snap
-                                        .channels
-                                        .iter()
-                                        .find(|c| c.id == vc)
-                                        .map(|c| c.name.as_str())
-                                        .unwrap_or("Ses");
-                                    ui.label(
-                                        RichText::new(format!("🔊 {cname}"))
-                                            .size(10.5)
-                                            .color(ACCENT_GREEN),
+                                ui.vertical(|ui| {
+                                    let nm = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&u.username)
+                                                .strong()
+                                                .size(13.0)
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .sense(egui::Sense::click()),
                                     );
-                                } else if !u.bio.is_empty() {
-                                    let short_bio: String = u.bio.chars().take(24).collect();
-                                    ui.label(RichText::new(short_bio).size(10.5).color(TEXT_MUTED));
-                                }
-                                nm
-                            })
-                            .inner
-                        });
-                        if row.inner.clicked() {
-                            self.inspecting_user_id = Some(u.id);
+                                    if let Some(vc) = u.voice_channel_id {
+                                        let cname = snap
+                                            .channels
+                                            .iter()
+                                            .find(|c| c.id == vc)
+                                            .map(|c| c.name.as_str())
+                                            .unwrap_or("Ses");
+                                        ui.label(
+                                            RichText::new(format!("🔊 {cname}"))
+                                                .size(10.5)
+                                                .color(ACCENT_GREEN),
+                                        );
+                                    } else if !u.custom_status.is_empty() {
+                                        let st_txt: String =
+                                            u.custom_status.chars().take(24).collect();
+                                        ui.label(RichText::new(st_txt).size(10.5).color(TEXT_MUTED));
+                                    }
+                                    nm
+                                })
+                                .inner
+                            });
+                            if row.inner.clicked() {
+                                self.inspecting_user_id = Some(u.id);
+                            }
+                            ui.add_space(6.0);
                         }
-                        ui.add_space(7.0);
-                    }
-                });
+
+                        if !offline_users.is_empty() {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new(format!("ÇEVRİMDIŞI — {}", offline_users.len()))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.add_space(6.0);
+                            for u in offline_users {
+                                let row = ui.horizontal(|ui| {
+                                    let key = format!("u-{}", u.id);
+                                    self.draw_user_avatar(
+                                        ui,
+                                        ctx,
+                                        &key,
+                                        &u.username,
+                                        u.color,
+                                        u.avatar_b64.as_deref(),
+                                        32.0,
+                                        false,
+                                        Some((PresenceStatus::Invisible, false)),
+                                        true,
+                                        pal.sidebar,
+                                    );
+                                    ui.vertical(|ui| {
+                                        let nm = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&u.username)
+                                                    .size(13.0)
+                                                    .color(TEXT_MUTED),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        );
+                                        ui.label(
+                                            RichText::new("Çevrimdışı")
+                                                .size(10.0)
+                                                .color(ACCENT_GRAY),
+                                        );
+                                        nm
+                                    })
+                                    .inner
+                                });
+                                if row.inner.clicked() {
+                                    self.inspecting_user_id = Some(u.id);
+                                }
+                                ui.add_space(6.0);
+                            }
+                        }
+                    });
             });
 
         // 4. Center Chat Area
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(pal.chat))
             .show(ctx, |ui| {
-                let active_ch_name = snap
+                let active_ch = snap
                     .channels
                     .iter()
                     .find(|c| c.id == self.active_text_channel)
+                    .cloned();
+                let active_ch_name = active_ch
+                    .as_ref()
                     .map(|c| c.name.clone())
                     .unwrap_or_else(|| "genel".to_string());
+                let active_ch_topic = active_ch
+                    .as_ref()
+                    .map(|c| c.topic.clone())
+                    .unwrap_or_default();
 
                 egui::TopBottomPanel::top("chat_header")
                     .frame(egui::Frame::NONE.fill(pal.chat).inner_margin(Margin::symmetric(16, 12)))
@@ -957,9 +2535,17 @@ impl eframe::App for RustCommApp {
                                     .size(15.5)
                                     .color(TEXT_PRIMARY),
                             );
+                            if !active_ch_topic.is_empty() {
+                                ui.separator();
+                                ui.label(
+                                    RichText::new(&active_ch_topic)
+                                        .size(12.0)
+                                        .color(TEXT_MUTED),
+                                );
+                            }
                             if let Some((ref msg, when)) = self.toast {
                                 if when.elapsed() < Duration::from_secs(3) {
-                                    ui.add_space(12.0);
+                                    ui.add_space(10.0);
                                     ui.label(RichText::new(msg).size(12.0).color(ACCENT_GREEN));
                                 }
                             }
@@ -988,7 +2574,9 @@ impl eframe::App for RustCommApp {
                             let input_resp = ui.add_sized(
                                 Vec2::new(ui.available_width() - 88.0, 38.0),
                                 egui::TextEdit::singleline(&mut self.chat_draft)
-                                    .hint_text(format!("#{active_ch_name} kanalına mesaj gönder..."))
+                                    .hint_text(format!(
+                                        "#{active_ch_name} kanalına mesaj gönder..."
+                                    ))
                                     .margin(Margin::symmetric(12, 9)),
                             );
                             let enter_pressed = input_resp.lost_focus()
@@ -1027,627 +2615,94 @@ impl eframe::App for RustCommApp {
                             .inner_margin(Margin::symmetric(16, 12))
                             .show(ui, |ui| {
                                 for m in msgs {
-                                    let author_av = snap
-                                        .users
-                                        .iter()
-                                        .find(|u| u.id == m.author_id)
-                                        .and_then(|u| u.avatar_b64.clone());
-                                    ui.horizontal_top(|ui| {
-                                        let key = format!("u-{}", m.author_id);
-                                        self.draw_user_avatar(
-                                            ui,
-                                            ctx,
-                                            &key,
-                                            &m.author_name,
-                                            m.author_color,
-                                            author_av.as_deref(),
-                                            36.0,
-                                            false,
-                                            None,
-                                        );
-                                        ui.add_space(6.0);
-                                        ui.vertical(|ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(&m.author_name)
-                                                        .strong()
-                                                        .size(13.5)
-                                                        .color(Color32::from_rgb(
-                                                            m.author_color[0].saturating_add(40),
-                                                            m.author_color[1].saturating_add(40),
-                                                            m.author_color[2].saturating_add(40),
-                                                        )),
-                                                );
-                                                ui.label(
-                                                    RichText::new(&m.timestamp)
-                                                        .size(11.0)
-                                                        .color(TEXT_MUTED),
-                                                );
-                                            });
+                                    if self.profile.compact_messages {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(&m.timestamp)
+                                                    .size(10.5)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("{}:", m.author_name))
+                                                    .strong()
+                                                    .size(13.0)
+                                                    .color(Color32::from_rgb(
+                                                        m.author_color[0].saturating_add(40),
+                                                        m.author_color[1].saturating_add(40),
+                                                        m.author_color[2].saturating_add(40),
+                                                    )),
+                                            );
                                             ui.label(
                                                 RichText::new(&m.text)
-                                                    .size(13.5)
+                                                    .size(13.0)
                                                     .color(TEXT_PRIMARY),
                                             );
                                         });
-                                    });
-                                    ui.add_space(10.0);
+                                        ui.add_space(4.0);
+                                    } else {
+                                        let author_av = snap
+                                            .users
+                                            .iter()
+                                            .find(|u| u.id == m.author_id)
+                                            .and_then(|u| u.avatar_b64.clone());
+                                        ui.horizontal_top(|ui| {
+                                            let key = format!("u-{}", m.author_id);
+                                            self.draw_user_avatar(
+                                                ui,
+                                                ctx,
+                                                &key,
+                                                &m.author_name,
+                                                m.author_color,
+                                                author_av.as_deref(),
+                                                36.0,
+                                                false,
+                                                None,
+                                                false,
+                                                pal.chat,
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.vertical(|ui| {
+                                                ui.horizontal(|ui| {
+                                                    let author_click = ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&m.author_name)
+                                                                .strong()
+                                                                .size(13.5)
+                                                                .color(Color32::from_rgb(
+                                                                    m.author_color[0]
+                                                                        .saturating_add(40),
+                                                                    m.author_color[1]
+                                                                        .saturating_add(40),
+                                                                    m.author_color[2]
+                                                                        .saturating_add(40),
+                                                                )),
+                                                        )
+                                                        .sense(egui::Sense::click()),
+                                                    );
+                                                    if m.author_id > 0 && author_click.clicked() {
+                                                        self.inspecting_user_id = Some(m.author_id);
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(&m.timestamp)
+                                                            .size(11.0)
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                });
+                                                ui.label(
+                                                    RichText::new(&m.text)
+                                                        .size(13.5)
+                                                        .color(TEXT_PRIMARY),
+                                                );
+                                            });
+                                        });
+                                        ui.add_space(10.0);
+                                    }
                                 }
                             });
                     });
             });
 
-        // 5. Full Discord-Style Settings Window (Profile / Voice & Devices / Server / Appearance)
-        if self.show_settings {
-            let mut open = true;
-            egui::Window::new("Ayarlar")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(true)
-                .default_size(Vec2::new(660.0, 480.0))
-                .show(ctx, |ui| {
-                    ui.horizontal_top(|ui| {
-                        // Left Navigation Tabs
-                        ui.vertical(|ui| {
-                            ui.set_width(155.0);
-                            ui.label(
-                                RichText::new("KULLANICI AYARLARI")
-                                    .size(10.5)
-                                    .strong()
-                                    .color(TEXT_MUTED),
-                            );
-                            ui.add_space(4.0);
-                            for (tab, label) in [
-                                (SettingsTab::Profile, "👤  Profil & PP"),
-                                (SettingsTab::Voice, "🎤  Ses ve Cihazlar"),
-                                (SettingsTab::Appearance, "🎨  Görünüm"),
-                            ] {
-                                let sel = self.settings_tab == tab;
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new(label).size(13.0).color(
-                                            if sel { Color32::WHITE } else { TEXT_PRIMARY },
-                                        ))
-                                        .fill(if sel { ACCENT_BLURPLE } else { Color32::TRANSPARENT })
-                                        .min_size(Vec2::new(148.0, 32.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.settings_tab = tab;
-                                    if tab == SettingsTab::Voice {
-                                        self.refresh_audio_devices();
-                                    }
-                                }
-                            }
-                            ui.add_space(12.0);
-                            ui.label(
-                                RichText::new("SUNUCU")
-                                    .size(10.5)
-                                    .strong()
-                                    .color(TEXT_MUTED),
-                            );
-                            ui.add_space(4.0);
-                            let srv_sel = self.settings_tab == SettingsTab::Server;
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("🌐  Sunucu Ayarları").size(13.0).color(
-                                            if srv_sel { Color32::WHITE } else { TEXT_PRIMARY },
-                                        ),
-                                    )
-                                    .fill(if srv_sel {
-                                        ACCENT_BLURPLE
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    })
-                                    .min_size(Vec2::new(148.0, 32.0)),
-                                )
-                                .clicked()
-                            {
-                                self.server_name_draft = snap.server_name.clone();
-                                self.server_desc_draft = snap.server_description.clone();
-                                self.settings_tab = SettingsTab::Server;
-                            }
-                        });
-
-                        ui.separator();
-
-                        // Right Settings Content
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            ui.set_min_width(460.0);
-                            match self.settings_tab {
-                                SettingsTab::Profile => {
-                                    ui.heading("Profil & Hesap Ayarları");
-                                    ui.add_space(8.0);
-
-                                    // Live Profile Preview Card
-                                    egui::Frame::NONE
-                                        .fill(pal.user_bar)
-                                        .corner_radius(CornerRadius::same(12))
-                                        .inner_margin(Margin::same(14))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                let nm = self.profile.username.clone();
-                                                let col = self.profile.color;
-                                                let av = self.profile.avatar_b64.clone();
-                                                let st = self.profile.status;
-                                                self.draw_user_avatar(
-                                                    ui,
-                                                    ctx,
-                                                    "me",
-                                                    &nm,
-                                                    col,
-                                                    av.as_deref(),
-                                                    64.0,
-                                                    false,
-                                                    Some(st),
-                                                );
-                                                ui.add_space(10.0);
-                                                ui.vertical(|ui| {
-                                                    ui.label(
-                                                        RichText::new(&self.profile.username)
-                                                            .strong()
-                                                            .size(16.0),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(presence_label(
-                                                            self.profile.status,
-                                                        ))
-                                                        .size(12.0)
-                                                        .color(presence_color(self.profile.status)),
-                                                    );
-                                                    ui.add_space(4.0);
-                                                    ui.horizontal(|ui| {
-                                                        if ui
-                                                            .add(
-                                                                egui::Button::new(
-                                                                    RichText::new(
-                                                                        "PP Yükle (JPG/PNG/GIF)",
-                                                                    )
-                                                                    .color(Color32::WHITE),
-                                                                )
-                                                                .fill(ACCENT_BLURPLE),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            self.pick_avatar_file();
-                                                        }
-                                                        if self.profile.avatar_b64.is_some()
-                                                            && ui.button("PP Kaldır").clicked()
-                                                        {
-                                                            self.profile.avatar_b64 = None;
-                                                            self.push_profile_to_server();
-                                                            self.show_toast("Profil resmi kaldırıldı");
-                                                        }
-                                                    });
-                                                });
-                                            });
-                                        });
-
-                                    ui.add_space(12.0);
-                                    ui.label(RichText::new("GÖRÜNEN İSİM").size(11.0).color(TEXT_MUTED));
-                                    ui.text_edit_singleline(&mut self.profile.username);
-
-                                    ui.add_space(8.0);
-                                    ui.label(RichText::new("HAKKINDA / ÖZEL DURUM").size(11.0).color(TEXT_MUTED));
-                                    ui.text_edit_singleline(&mut self.profile.bio);
-
-                                    ui.add_space(8.0);
-                                    ui.label(RichText::new("DURUM").size(11.0).color(TEXT_MUTED));
-                                    ui.horizontal(|ui| {
-                                        for st in [
-                                            PresenceStatus::Online,
-                                            PresenceStatus::Idle,
-                                            PresenceStatus::Dnd,
-                                            PresenceStatus::Invisible,
-                                        ] {
-                                            ui.selectable_value(
-                                                &mut self.profile.status,
-                                                st,
-                                                presence_label(st),
-                                            );
-                                        }
-                                    });
-
-                                    ui.add_space(8.0);
-                                    ui.label(RichText::new("AVATAR RENGİ").size(11.0).color(TEXT_MUTED));
-                                    ui.horizontal(|ui| {
-                                        for &c in PRESET_COLORS {
-                                            let selected = self.profile.color == c;
-                                            let btn = egui::Button::new("")
-                                                .fill(Color32::from_rgb(c[0], c[1], c[2]))
-                                                .stroke(if selected {
-                                                    Stroke::new(2.0_f32, Color32::WHITE)
-                                                } else {
-                                                    Stroke::NONE
-                                                })
-                                                .corner_radius(CornerRadius::same(14))
-                                                .min_size(Vec2::splat(26.0));
-                                            if ui.add(btn).clicked() {
-                                                self.profile.color = c;
-                                            }
-                                        }
-                                    });
-
-                                    ui.add_space(14.0);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Profili Kaydet & Uygula")
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(ACCENT_GREEN)
-                                            .min_size(Vec2::new(180.0, 34.0)),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.push_profile_to_server();
-                                        self.show_toast("Profil kaydedildi!");
-                                    }
-                                }
-
-                                SettingsTab::Voice => {
-                                    ui.horizontal(|ui| {
-                                        ui.heading("Ses ve Cihaz Ayarları");
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui.button("🔄 Cihazları Yenile").clicked() {
-                                                    self.refresh_audio_devices();
-                                                }
-                                            },
-                                        );
-                                    });
-                                    ui.add_space(8.0);
-
-                                    let mut device_changed = false;
-
-                                    // Input Device Picker
-                                    ui.label(
-                                        RichText::new("GİRİŞ CİHAZI (MİKROFON)")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(TEXT_MUTED),
-                                    );
-                                    let cur_in = self
-                                        .profile
-                                        .input_device
-                                        .as_deref()
-                                        .unwrap_or("Varsayılan Sistem Mikrofonu");
-                                    egui::ComboBox::from_id_salt("rc_input_dev")
-                                        .width(420.0)
-                                        .selected_text(cur_in)
-                                        .show_ui(ui, |ui| {
-                                            if ui
-                                                .selectable_label(
-                                                    self.profile.input_device.is_none(),
-                                                    "Varsayılan Sistem Mikrofonu",
-                                                )
-                                                .clicked()
-                                            {
-                                                self.profile.input_device = None;
-                                                device_changed = true;
-                                            }
-                                            for name in &self.input_devices {
-                                                let sel = self.profile.input_device.as_deref()
-                                                    == Some(name.as_str());
-                                                if ui.selectable_label(sel, name).clicked() {
-                                                    self.profile.input_device = Some(name.clone());
-                                                    device_changed = true;
-                                                }
-                                            }
-                                        });
-
-                                    ui.add_space(10.0);
-
-                                    // Output Device Picker (Headphones / Speakers / Monitor)
-                                    ui.label(
-                                        RichText::new("ÇIKIŞ CİHAZI (KULAKLIK / HOPARLÖR)")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(TEXT_MUTED),
-                                    );
-                                    let cur_out = self
-                                        .profile
-                                        .output_device
-                                        .as_deref()
-                                        .unwrap_or("Varsayılan Sistem Çıkışı");
-                                    egui::ComboBox::from_id_salt("rc_output_dev")
-                                        .width(420.0)
-                                        .selected_text(cur_out)
-                                        .show_ui(ui, |ui| {
-                                            if ui
-                                                .selectable_label(
-                                                    self.profile.output_device.is_none(),
-                                                    "Varsayılan Sistem Çıkışı",
-                                                )
-                                                .clicked()
-                                            {
-                                                self.profile.output_device = None;
-                                                device_changed = true;
-                                            }
-                                            for name in &self.output_devices {
-                                                let sel = self.profile.output_device.as_deref()
-                                                    == Some(name.as_str());
-                                                if ui.selectable_label(sel, name).clicked() {
-                                                    self.profile.output_device = Some(name.clone());
-                                                    device_changed = true;
-                                                }
-                                            }
-                                        });
-
-                                    if device_changed {
-                                        self.profile.save();
-                                        self.voice.restart_with_devices(
-                                            self.profile.input_device.clone(),
-                                            self.profile.output_device.clone(),
-                                        );
-                                        self.show_toast("Ses cihazı değiştirildi!");
-                                    }
-
-                                    ui.add_space(12.0);
-                                    let mut in_gain = self.profile.input_gain * 100.0;
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(&mut in_gain, 0.0..=250.0)
-                                                .text("Mikrofon Kazancı %"),
-                                        )
-                                        .changed()
-                                    {
-                                        self.profile.input_gain = in_gain / 100.0;
-                                        self.voice.shared.set_input_gain(self.profile.input_gain);
-                                        self.profile.save();
-                                    }
-
-                                    let mut out_gain = self.profile.output_gain * 100.0;
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(&mut out_gain, 0.0..=200.0)
-                                                .text("Çıkış Sesi %"),
-                                        )
-                                        .changed()
-                                    {
-                                        self.profile.output_gain = out_gain / 100.0;
-                                        self.voice.shared.set_output_gain(self.profile.output_gain);
-                                        self.profile.save();
-                                    }
-
-                                    let mut vad = self.profile.vad_threshold * 1000.0;
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(&mut vad, 2.0..=150.0)
-                                                .text("Gürültü Eşiği (VAD)"),
-                                        )
-                                        .changed()
-                                    {
-                                        self.profile.vad_threshold = vad / 1000.0;
-                                        self.voice
-                                            .shared
-                                            .set_vad_threshold(self.profile.vad_threshold);
-                                        self.profile.save();
-                                    }
-
-                                    ui.add_space(12.0);
-                                    ui.label(
-                                        RichText::new("MİKROFON TESTİ")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(TEXT_MUTED),
-                                    );
-                                    let testing = self.voice.shared.loopback.load(Ordering::Relaxed)
-                                        || self.voice.is_local_test_only();
-                                    ui.horizontal(|ui| {
-                                        let btn_txt = if testing {
-                                            "⏹ Testi Durdur"
-                                        } else {
-                                            "🎤 Mikrofonu Test Et (Kendini Dinle)"
-                                        };
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(btn_txt)
-                                                        .strong()
-                                                        .color(Color32::WHITE),
-                                                )
-                                                .fill(if testing {
-                                                    ACCENT_RED
-                                                } else {
-                                                    ACCENT_BLURPLE
-                                                })
-                                                .min_size(Vec2::new(230.0, 34.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            if testing {
-                                                self.voice
-                                                    .shared
-                                                    .loopback
-                                                    .store(false, Ordering::Relaxed);
-                                                if self.voice.is_local_test_only() {
-                                                    self.voice.stop();
-                                                }
-                                            } else {
-                                                self.voice
-                                                    .shared
-                                                    .loopback
-                                                    .store(true, Ordering::Relaxed);
-                                                if !self.voice.shared.running.load(Ordering::Relaxed)
-                                                {
-                                                    self.voice.start_local_test(
-                                                        self.profile.input_device.clone(),
-                                                        self.profile.output_device.clone(),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    });
-
-                                    ui.add_space(6.0);
-                                    let lvl = self.voice.shared.mic_level();
-                                    let (bar_rect, _) = ui.allocate_exact_size(
-                                        Vec2::new(420.0, 10.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().rect_filled(
-                                        bar_rect,
-                                        CornerRadius::same(5),
-                                        pal.input,
-                                    );
-                                    let fill = egui::Rect::from_min_size(
-                                        bar_rect.min,
-                                        Vec2::new(bar_rect.width() * lvl, bar_rect.height()),
-                                    );
-                                    ui.painter().rect_filled(
-                                        fill,
-                                        CornerRadius::same(5),
-                                        ACCENT_GREEN,
-                                    );
-                                }
-
-                                SettingsTab::Server => {
-                                    ui.heading("Sunucu Ayarları");
-                                    ui.add_space(8.0);
-
-                                    ui.label(
-                                        RichText::new("SUNUCU BAĞLANTISI (IP:PORT)")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(TEXT_MUTED),
-                                    );
-                                    ui.horizontal(|ui| {
-                                        ui.text_edit_singleline(&mut self.profile.server_host);
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("Bağlan").color(Color32::WHITE),
-                                                )
-                                                .fill(ACCENT_BLURPLE),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.profile.save();
-                                            self.connect_now();
-                                        }
-                                        if ui.button("Yerel Sunucu").clicked() {
-                                            self.net.start_local_server(
-                                                self.server_name_draft.clone(),
-                                            );
-                                            self.profile.server_host = format!(
-                                                "127.0.0.1:{}",
-                                                rc_proto::DEFAULT_TCP_PORT
-                                            );
-                                            self.profile.save();
-                                            self.connect_now();
-                                        }
-                                    });
-
-                                    ui.add_space(12.0);
-                                    ui.separator();
-                                    ui.add_space(8.0);
-
-                                    ui.label(
-                                        RichText::new("SUNUCU ADI")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(TEXT_MUTED),
-                                    );
-                                    ui.text_edit_singleline(&mut self.server_name_draft);
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new("SUNUCU AÇIKLAMASI")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(TEXT_MUTED),
-                                    );
-                                    ui.text_edit_singleline(&mut self.server_desc_draft);
-                                    ui.add_space(8.0);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Sunucu Bilgilerini Güncelle")
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(ACCENT_GREEN),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.net.send(ClientPacket::UpdateServerSettings {
-                                            server_name: self.server_name_draft.clone(),
-                                            description: self.server_desc_draft.clone(),
-                                        });
-                                        self.show_toast("Sunucu ayarları güncellendi!");
-                                    }
-
-                                    ui.add_space(12.0);
-                                    ui.separator();
-                                    ui.add_space(8.0);
-                                    ui.label(
-                                        RichText::new("KANAL YÖNETİMİ")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(TEXT_MUTED),
-                                    );
-                                    for ch in &snap.channels {
-                                        ui.horizontal(|ui| {
-                                            let prefix = if ch.kind == ChannelKind::Text {
-                                                "#"
-                                            } else {
-                                                "🔊"
-                                            };
-                                            ui.label(format!("{prefix} {}", ch.name));
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                RichText::new("Sil")
-                                                                    .size(11.0)
-                                                                    .color(Color32::WHITE),
-                                                            )
-                                                            .fill(ACCENT_RED),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        self.net.delete_channel(ch.id);
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    }
-                                }
-
-                                SettingsTab::Appearance => {
-                                    ui.heading("Görünüm");
-                                    ui.add_space(8.0);
-                                    ui.label(RichText::new("TEMA").size(11.0).color(TEXT_MUTED));
-                                    ui.horizontal(|ui| {
-                                        for (th, label) in [
-                                            (AppTheme::DiscordDark, "Discord Koyu"),
-                                            (AppTheme::OledBlack, "OLED Siyah"),
-                                            (AppTheme::MidnightPurple, "Gece Moru"),
-                                        ] {
-                                            if ui
-                                                .selectable_label(self.profile.theme == th, label)
-                                                .clicked()
-                                            {
-                                                self.profile.theme = th;
-                                                self.profile.save();
-                                            }
-                                        }
-                                    });
-                                }
-                            }
-                        });
-                    });
-                });
-            if !open {
-                self.show_settings = false;
-            }
-        }
-
-        // 6. Member Profile Popover Card
+        // 5. Rich Discord Member Profile Popover Window
         if let Some(uid) = self.inspecting_user_id {
             if let Some(u) = snap.users.iter().find(|u| u.id == uid).cloned() {
                 let mut open = true;
@@ -1655,44 +2710,22 @@ impl eframe::App for RustCommApp {
                     .open(&mut open)
                     .collapsible(false)
                     .resizable(false)
-                    .default_width(280.0)
+                    .default_width(340.0)
+                    .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
                     .show(ctx, |ui| {
-                        ui.horizontal(|ui| {
-                            let key = format!("u-{}", u.id);
-                            self.draw_user_avatar(
-                                ui,
-                                ctx,
-                                &key,
-                                &u.username,
-                                u.color,
-                                u.avatar_b64.as_deref(),
-                                56.0,
-                                u.speaking,
-                                Some(u.status),
-                            );
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(&u.username).strong().size(15.0));
-                                ui.label(
-                                    RichText::new(presence_label(u.status))
-                                        .size(11.5)
-                                        .color(presence_color(u.status)),
-                                );
-                            });
-                        });
-                        if !u.bio.is_empty() {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(&u.bio).size(12.5).color(TEXT_PRIMARY));
-                        }
-                        if u.id != snap.my_user_id {
-                            ui.add_space(8.0);
-                            let mut g = self.voice.shared.get_user_gain(u.id) * 100.0;
-                            if ui
-                                .add(egui::Slider::new(&mut g, 0.0..=200.0).text("Kullanıcı Sesi %"))
-                                .changed()
-                            {
-                                self.voice.shared.set_user_gain(u.id, g / 100.0);
-                            }
-                        }
+                        let key = if u.id == snap.my_user_id {
+                            "me".to_string()
+                        } else {
+                            format!("u-{}", u.id)
+                        };
+                        self.render_discord_profile_card(
+                            ui,
+                            ctx,
+                            &u,
+                            &key,
+                            u.id == snap.my_user_id,
+                            pal,
+                        );
                     });
                 if !open {
                     self.inspecting_user_id = None;
@@ -1702,14 +2735,14 @@ impl eframe::App for RustCommApp {
             }
         }
 
-        // 7. New Channel Modal
-        if self.show_new_channel {
+        // 6. Quick New Channel Modal
+        if self.show_new_channel_modal {
             let mut open = true;
             egui::Window::new("Yeni Kanal Oluştur")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(300.0)
+                .default_width(320.0)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.selectable_value(
@@ -1724,7 +2757,11 @@ impl eframe::App for RustCommApp {
                         );
                     });
                     ui.add_space(6.0);
+                    ui.label("Kanal Adı");
                     ui.text_edit_singleline(&mut self.new_channel_name);
+                    ui.add_space(4.0);
+                    ui.label("Konu / Açıklama (isteğe bağlı)");
+                    ui.text_edit_singleline(&mut self.new_channel_topic);
                     ui.add_space(8.0);
                     if ui
                         .add(
@@ -1735,12 +2772,18 @@ impl eframe::App for RustCommApp {
                         && !self.new_channel_name.trim().is_empty()
                     {
                         let name = std::mem::take(&mut self.new_channel_name);
-                        self.net.create_channel(name, self.new_channel_kind);
-                        self.show_new_channel = false;
+                        let topic = std::mem::take(&mut self.new_channel_topic);
+                        self.net.send(ClientPacket::CreateChannel {
+                            name,
+                            kind: self.new_channel_kind,
+                            topic,
+                            user_limit: 0,
+                        });
+                        self.show_new_channel_modal = false;
                     }
                 });
             if !open {
-                self.show_new_channel = false;
+                self.show_new_channel_modal = false;
             }
         }
     }
@@ -1750,8 +2793,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Rust Communication")
-            .with_inner_size([1140.0, 740.0])
-            .with_min_inner_size([820.0, 540.0]),
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([860.0, 560.0]),
         ..Default::default()
     };
     eframe::run_native(
