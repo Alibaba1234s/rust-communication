@@ -14,6 +14,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, RwLock};
 
 const MAX_HISTORY: usize = 200;
+const MAX_AVATAR_B64_LEN: usize = 400_000; // ~300 KB avatar/GIF cap
 
 struct ClientHandle {
     info: UserInfo,
@@ -23,6 +24,7 @@ struct ClientHandle {
 
 struct ServerState {
     server_name: String,
+    server_description: String,
     udp_port: u16,
     channels: Vec<ChannelInfo>,
     clients: HashMap<u32, ClientHandle>,
@@ -68,6 +70,7 @@ impl ServerState {
         ];
         Self {
             server_name,
+            server_description: "Düşük gecikmeli Rust ses ve sohbet sunucusu".to_string(),
             udp_port,
             channels,
             clients: HashMap::new(),
@@ -76,8 +79,8 @@ impl ServerState {
                 channel_id: 1,
                 author_id: 0,
                 author_name: "Sistem".to_string(),
-                author_color: [225, 29, 72],
-                text: "Rust Communication sunucusu hazır. Ses odasına katıl veya sohbete yaz!"
+                author_color: [88, 101, 242],
+                text: "Rust Communication v0.2 sunucusu hazır. Ses cihazını Ayarlar'dan seçip sohbete katılabilirsin!"
                     .to_string(),
                 timestamp: Local::now().format("%H:%M").to_string(),
             }],
@@ -104,11 +107,17 @@ impl ServerState {
 
     fn broadcast_state(&self) {
         let pkt = ServerPacket::StateSync {
+            server_name: self.server_name.clone(),
+            server_description: self.server_description.clone(),
             channels: self.channels.clone(),
             users: self.users_snapshot(),
         };
         self.broadcast_packet(&pkt);
     }
+}
+
+fn sanitize_avatar(av: Option<String>) -> Option<String> {
+    av.filter(|s| !s.is_empty() && s.len() <= MAX_AVATAR_B64_LEN)
 }
 
 pub async fn run_server(tcp_bind: &str, udp_bind: &str, server_name: String) -> Result<(), String> {
@@ -127,7 +136,6 @@ pub async fn run_server(tcp_bind: &str, udp_bind: &str, server_name: String) -> 
 
     let state = Arc::new(RwLock::new(ServerState::new(server_name, udp_port)));
 
-    // Spawn ultra-low-latency UDP voice SFU loop
     let udp_state = state.clone();
     let udp_sock = udp_socket.clone();
     tokio::spawn(async move {
@@ -207,7 +215,13 @@ async fn handle_client(stream: TcpStream, state: Arc<RwLock<ServerState>>) {
             continue;
         };
         match pkt {
-            ClientPacket::Hello { username, color } => {
+            ClientPacket::Hello {
+                username,
+                color,
+                bio,
+                status,
+                avatar_b64,
+            } => {
                 let clean_name = username.trim();
                 let name = if clean_name.is_empty() {
                     "Kullanıcı".to_string()
@@ -221,6 +235,9 @@ async fn handle_client(stream: TcpStream, state: Arc<RwLock<ServerState>>) {
                     id,
                     username: name,
                     color,
+                    bio: bio.trim().chars().take(120).collect(),
+                    status,
+                    avatar_b64: sanitize_avatar(avatar_b64),
                     voice_channel_id: None,
                     muted: false,
                     deafened: false,
@@ -237,6 +254,7 @@ async fn handle_client(stream: TcpStream, state: Arc<RwLock<ServerState>>) {
                 let welcome = ServerPacket::Welcome {
                     user_id: id,
                     server_name: st.server_name.clone(),
+                    server_description: st.server_description.clone(),
                     udp_port: st.udp_port,
                     channels: st.channels.clone(),
                     users: st.users_snapshot(),
@@ -246,6 +264,39 @@ async fn handle_client(stream: TcpStream, state: Arc<RwLock<ServerState>>) {
                     wline.push('\n');
                     let _ = tx.send(wline);
                 }
+                st.broadcast_state();
+            }
+            ClientPacket::UpdateProfile {
+                username,
+                color,
+                bio,
+                status,
+                avatar_b64,
+            } => {
+                let Some(uid) = user_id else { continue };
+                let clean_name = username.trim();
+                let mut st = state.write().await;
+                if let Some(c) = st.clients.get_mut(&uid) {
+                    if !clean_name.is_empty() {
+                        c.info.username = clean_name.chars().take(28).collect();
+                    }
+                    c.info.color = color;
+                    c.info.bio = bio.trim().chars().take(120).collect();
+                    c.info.status = status;
+                    c.info.avatar_b64 = sanitize_avatar(avatar_b64);
+                }
+                st.broadcast_state();
+            }
+            ClientPacket::UpdateServerSettings {
+                server_name,
+                description,
+            } => {
+                let mut st = state.write().await;
+                let clean = server_name.trim();
+                if !clean.is_empty() {
+                    st.server_name = clean.chars().take(36).collect();
+                }
+                st.server_description = description.trim().chars().take(160).collect();
                 st.broadcast_state();
             }
             ClientPacket::SendChat { channel_id, text } => {
@@ -291,6 +342,31 @@ async fn handle_client(stream: TcpStream, state: Arc<RwLock<ServerState>>) {
                     kind,
                 });
                 st.broadcast_state();
+            }
+            ClientPacket::DeleteChannel { channel_id } => {
+                let mut st = state.write().await;
+                let same_kind_count = st
+                    .channels
+                    .iter()
+                    .find(|c| c.id == channel_id)
+                    .map(|target| {
+                        st.channels
+                            .iter()
+                            .filter(|c| c.kind == target.kind)
+                            .count()
+                    })
+                    .unwrap_or(0);
+                // Keep at least 1 text and 1 voice channel
+                if same_kind_count > 1 {
+                    st.channels.retain(|c| c.id != channel_id);
+                    for c in st.clients.values_mut() {
+                        if c.info.voice_channel_id == Some(channel_id) {
+                            c.info.voice_channel_id = None;
+                            c.info.speaking = false;
+                        }
+                    }
+                    st.broadcast_state();
+                }
             }
             ClientPacket::JoinVoice { channel_id } => {
                 let Some(uid) = user_id else { continue };

@@ -1,4 +1,4 @@
-//! Shared control, chat, and low-latency UDP voice protocol for Rust Communication.
+//! Shared control, chat, profile, server settings, and low-latency UDP voice protocol.
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,16 @@ pub enum ChannelKind {
     Voice,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PresenceStatus {
+    #[default]
+    Online,
+    Idle,
+    Dnd,
+    Invisible,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelInfo {
     pub id: u32,
@@ -28,6 +38,13 @@ pub struct UserInfo {
     pub id: u32,
     pub username: String,
     pub color: [u8; 3],
+    #[serde(default)]
+    pub bio: String,
+    #[serde(default)]
+    pub status: PresenceStatus,
+    /// Optional base64-encoded PNG/JPG/GIF avatar (capped for fast sync)
+    #[serde(default)]
+    pub avatar_b64: Option<String>,
     pub voice_channel_id: Option<u32>,
     pub muted: bool,
     pub deafened: bool,
@@ -51,6 +68,23 @@ pub enum ClientPacket {
     Hello {
         username: String,
         color: [u8; 3],
+        #[serde(default)]
+        bio: String,
+        #[serde(default)]
+        status: PresenceStatus,
+        #[serde(default)]
+        avatar_b64: Option<String>,
+    },
+    UpdateProfile {
+        username: String,
+        color: [u8; 3],
+        bio: String,
+        status: PresenceStatus,
+        avatar_b64: Option<String>,
+    },
+    UpdateServerSettings {
+        server_name: String,
+        description: String,
     },
     SendChat {
         channel_id: u32,
@@ -59,6 +93,9 @@ pub enum ClientPacket {
     CreateChannel {
         name: String,
         kind: ChannelKind,
+    },
+    DeleteChannel {
+        channel_id: u32,
     },
     JoinVoice {
         channel_id: u32,
@@ -80,12 +117,17 @@ pub enum ServerPacket {
     Welcome {
         user_id: u32,
         server_name: String,
+        #[serde(default)]
+        server_description: String,
         udp_port: u16,
         channels: Vec<ChannelInfo>,
         users: Vec<UserInfo>,
         history: Vec<ChatMessage>,
     },
     StateSync {
+        server_name: String,
+        #[serde(default)]
+        server_description: String,
         channels: Vec<ChannelInfo>,
         users: Vec<UserInfo>,
     },
@@ -100,7 +142,6 @@ pub enum ServerPacket {
     },
 }
 
-/// Encodes a 16-bit linear PCM sample into 8-bit G.711 u-law (~2x compression, zero latency).
 #[inline]
 pub fn pcm16_to_ulaw(sample: i16) -> u8 {
     const BIAS: i32 = 0x84;
@@ -126,7 +167,6 @@ pub fn pcm16_to_ulaw(sample: i16) -> u8 {
     !(sign | (exponent << 4) | mantissa)
 }
 
-/// Decodes an 8-bit G.711 u-law byte back to 16-bit linear PCM.
 #[inline]
 pub fn ulaw_to_pcm16(byte: u8) -> i16 {
     let b = !byte;
@@ -155,8 +195,8 @@ pub fn encode_voice_packet(
     out.extend_from_slice(&user_id.to_le_bytes());
     out.extend_from_slice(&channel_id.to_le_bytes());
     out.extend_from_slice(&seq.to_le_bytes());
-    out.push(1); // codec 1 = u-law 24kHz mono
-    out.push(0); // flags
+    out.push(1);
+    out.push(0);
     for &s in samples_f32 {
         let clamped = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
         out.push(pcm16_to_ulaw(clamped));

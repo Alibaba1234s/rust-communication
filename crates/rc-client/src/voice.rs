@@ -1,4 +1,5 @@
-//! Low-latency WASAPI voice capture, UDP transport, VAD, and multi-user mixer.
+//! Low-latency WASAPI voice capture, explicit input/output device selection,
+//! standalone local mic test (loopback), UDP transport, VAD, and multi-user mixer.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rc_proto::{
@@ -12,7 +13,57 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const MAX_JITTER_SAMPLES: usize = VOICE_SAMPLE_RATE as usize / 4; // 250 ms max buffer per peer
+const MAX_JITTER_SAMPLES: usize = VOICE_SAMPLE_RATE as usize / 4; // 250 ms max buffer
+
+pub fn list_input_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let Ok(devs) = host.input_devices() else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = devs.filter_map(|d| d.name().ok()).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+pub fn list_output_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let Ok(devs) = host.output_devices() else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = devs.filter_map(|d| d.name().ok()).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn find_input_device(preferred: Option<&str>) -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    if let Some(target) = preferred {
+        if let Ok(devs) = host.input_devices() {
+            for d in devs {
+                if d.name().ok().as_deref() == Some(target) {
+                    return Some(d);
+                }
+            }
+        }
+    }
+    host.default_input_device()
+}
+
+fn find_output_device(preferred: Option<&str>) -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    if let Some(target) = preferred {
+        if let Ok(devs) = host.output_devices() {
+            for d in devs {
+                if d.name().ok().as_deref() == Some(target) {
+                    return Some(d);
+                }
+            }
+        }
+    }
+    host.default_output_device()
+}
 
 pub struct VoiceShared {
     pub running: AtomicBool,
@@ -20,15 +71,15 @@ pub struct VoiceShared {
     pub deafened: AtomicBool,
     pub loopback: AtomicBool,
     pub speaking: AtomicBool,
-    /// Stored as f32 bits (0.0..=1.0)
     pub mic_level_bits: AtomicU32,
-    /// Stored as f32 bits (0.005..=0.20)
     pub vad_threshold_bits: AtomicU32,
     pub input_gain_bits: AtomicU32,
     pub output_gain_bits: AtomicU32,
     pub user_gains: Mutex<HashMap<u32, f32>>,
     pub peer_buffers: Mutex<HashMap<u32, VecDeque<f32>>>,
     pub status_msg: Mutex<String>,
+    pub active_input_name: Mutex<String>,
+    pub active_output_name: Mutex<String>,
 }
 
 impl VoiceShared {
@@ -46,6 +97,8 @@ impl VoiceShared {
             user_gains: Mutex::new(HashMap::new()),
             peer_buffers: Mutex::new(HashMap::new()),
             status_msg: Mutex::new("Hazır".to_string()),
+            active_input_name: Mutex::new(String::new()),
+            active_output_name: Mutex::new(String::new()),
         }
     }
 
@@ -95,9 +148,19 @@ impl VoiceShared {
     }
 }
 
+#[derive(Clone)]
+struct VoiceSessionConfig {
+    server_udp: Option<String>, // None = local mic-test only
+    user_id: u32,
+    channel_id: u32,
+    input_device: Option<String>,
+    output_device: Option<String>,
+}
+
 pub struct VoiceEngine {
     pub shared: Arc<VoiceShared>,
     stop_flag: Arc<AtomicBool>,
+    last_session: Option<VoiceSessionConfig>,
 }
 
 impl VoiceEngine {
@@ -105,6 +168,7 @@ impl VoiceEngine {
         Self {
             shared: Arc::new(VoiceShared::new()),
             stop_flag: Arc::new(AtomicBool::new(true)),
+            last_session: None,
         }
     }
 
@@ -115,13 +179,69 @@ impl VoiceEngine {
         self.shared
             .mic_level_bits
             .store(0.0f32.to_bits(), Ordering::Relaxed);
+        self.last_session = None;
         if let Ok(mut pb) = self.shared.peer_buffers.lock() {
             pb.clear();
         }
     }
 
-    pub fn start(&mut self, server_udp: String, user_id: u32, channel_id: u32) {
+    pub fn start(
+        &mut self,
+        server_udp: String,
+        user_id: u32,
+        channel_id: u32,
+        input_device: Option<String>,
+        output_device: Option<String>,
+    ) {
+        let cfg = VoiceSessionConfig {
+            server_udp: Some(server_udp),
+            user_id,
+            channel_id,
+            input_device,
+            output_device,
+        };
+        self.launch(cfg);
+    }
+
+    /// Starts local-only mic loopback test even when not inside a voice room.
+    pub fn start_local_test(
+        &mut self,
+        input_device: Option<String>,
+        output_device: Option<String>,
+    ) {
+        let cfg = VoiceSessionConfig {
+            server_udp: None,
+            user_id: 0,
+            channel_id: 0,
+            input_device,
+            output_device,
+        };
+        self.launch(cfg);
+    }
+
+    /// Restarts the active voice session or local test immediately after user picks a new device.
+    pub fn restart_with_devices(
+        &mut self,
+        input_device: Option<String>,
+        output_device: Option<String>,
+    ) {
+        if let Some(mut cfg) = self.last_session.clone() {
+            cfg.input_device = input_device;
+            cfg.output_device = output_device;
+            self.launch(cfg);
+        }
+    }
+
+    pub fn is_local_test_only(&self) -> bool {
+        self.last_session
+            .as_ref()
+            .map(|c| c.server_udp.is_none())
+            .unwrap_or(false)
+    }
+
+    fn launch(&mut self, cfg: VoiceSessionConfig) {
         self.stop();
+        self.last_session = Some(cfg.clone());
         let stop = Arc::new(AtomicBool::new(false));
         self.stop_flag = stop.clone();
         self.shared.running.store(true, Ordering::SeqCst);
@@ -130,7 +250,7 @@ impl VoiceEngine {
         thread::Builder::new()
             .name("rc-voice-engine".to_string())
             .spawn(move || {
-                voice_thread_main(shared, stop, server_udp, user_id, channel_id);
+                voice_thread_main(shared, stop, cfg);
             })
             .ok();
     }
@@ -158,83 +278,80 @@ fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32, out: &mut Vec<f3
     }
 }
 
-fn voice_thread_main(
-    shared: Arc<VoiceShared>,
-    stop: Arc<AtomicBool>,
-    server_udp: String,
-    user_id: u32,
-    channel_id: u32,
-) {
+fn voice_thread_main(shared: Arc<VoiceShared>, stop: Arc<AtomicBool>, cfg: VoiceSessionConfig) {
     let set_status = |msg: &str| {
         if let Ok(mut s) = shared.status_msg.lock() {
             *s = msg.to_string();
         }
     };
 
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-        set_status("UDP soketi açılamadı");
-        return;
-    };
-    if sock.connect(&server_udp).is_err() {
-        set_status("Ses sunucusuna bağlanılamadı");
-        return;
-    }
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(25)));
-
-    // Send initial registration packet so server immediately knows our UDP endpoint.
-    let mut init_pkt = Vec::new();
-    encode_voice_packet(user_id, channel_id, 0, &[0.0f32; 8], &mut init_pkt);
-    let _ = sock.send(&init_pkt);
-
-    // Spawn UDP receiver thread
-    let rx_sock = match sock.try_clone() {
-        Ok(s) => s,
-        Err(_) => {
-            set_status("UDP dinleyici başlatılamadı");
+    let udp_sock: Option<UdpSocket> = if let Some(ref target) = cfg.server_udp {
+        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+            set_status("UDP soketi açılamadı");
+            return;
+        };
+        if sock.connect(target).is_err() {
+            set_status("Ses sunucusuna bağlanılamadı");
             return;
         }
-    };
-    let rx_shared = shared.clone();
-    let rx_stop = stop.clone();
-    thread::Builder::new()
-        .name("rc-voice-rx".to_string())
-        .spawn(move || {
-            let mut buf = vec![0u8; 4096];
-            let mut decoded = Vec::with_capacity(VOICE_FRAME_SAMPLES);
-            while !rx_stop.load(Ordering::Relaxed) {
-                let Ok(len) = rx_sock.recv(&mut buf) else {
-                    continue;
-                };
-                if rx_shared.deafened.load(Ordering::Relaxed) {
-                    continue;
-                }
-                let Some((hdr, payload)) = decode_voice_header(&buf[..len]) else {
-                    continue;
-                };
-                if hdr.channel_id != channel_id || hdr.user_id == user_id {
-                    continue;
-                }
-                decode_voice_ulaw_f32(payload, &mut decoded);
-                if let Ok(mut map) = rx_shared.peer_buffers.lock() {
-                    let q = map.entry(hdr.user_id).or_default();
-                    for &s in &decoded {
-                        if q.len() >= MAX_JITTER_SAMPLES {
-                            q.pop_front();
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(25)));
+        let mut init_pkt = Vec::new();
+        encode_voice_packet(cfg.user_id, cfg.channel_id, 0, &[0.0f32; 8], &mut init_pkt);
+        let _ = sock.send(&init_pkt);
+
+        if let Ok(rx_sock) = sock.try_clone() {
+            let rx_shared = shared.clone();
+            let rx_stop = stop.clone();
+            let ch_id = cfg.channel_id;
+            let my_uid = cfg.user_id;
+            thread::Builder::new()
+                .name("rc-voice-rx".to_string())
+                .spawn(move || {
+                    let mut buf = vec![0u8; 4096];
+                    let mut decoded = Vec::with_capacity(VOICE_FRAME_SAMPLES);
+                    while !rx_stop.load(Ordering::Relaxed) {
+                        let Ok(len) = rx_sock.recv(&mut buf) else {
+                            continue;
+                        };
+                        if rx_shared.deafened.load(Ordering::Relaxed) {
+                            continue;
                         }
-                        q.push_back(s);
+                        let Some((hdr, payload)) = decode_voice_header(&buf[..len]) else {
+                            continue;
+                        };
+                        if hdr.channel_id != ch_id || hdr.user_id == my_uid {
+                            continue;
+                        }
+                        decode_voice_ulaw_f32(payload, &mut decoded);
+                        if let Ok(mut map) = rx_shared.peer_buffers.lock() {
+                            let q = map.entry(hdr.user_id).or_default();
+                            for &s in &decoded {
+                                if q.len() >= MAX_JITTER_SAMPLES {
+                                    q.pop_front();
+                                }
+                                q.push_back(s);
+                            }
+                        }
                     }
-                }
-            }
-        })
-        .ok();
+                })
+                .ok();
+        }
+        Some(sock)
+    } else {
+        None
+    };
 
-    let host = cpal::default_host();
-
-    // Build output stream
-    let out_stream = host.default_output_device().and_then(|dev| {
-        let cfg = dev.default_output_config().ok()?;
-        let out_rate = cfg.sample_rate().0;
-        let out_ch = cfg.channels() as usize;
+    // Output stream on selected device
+    let out_dev = find_output_device(cfg.output_device.as_deref());
+    if let Some(ref d) = out_dev {
+        if let Ok(mut nm) = shared.active_output_name.lock() {
+            *nm = d.name().unwrap_or_default();
+        }
+    }
+    let out_stream = out_dev.and_then(|dev| {
+        let scfg = dev.default_output_config().ok()?;
+        let out_rate = scfg.sample_rate().0;
+        let out_ch = scfg.channels() as usize;
         let out_shared = shared.clone();
         let step = VOICE_SAMPLE_RATE as f64 / out_rate.max(1) as f64;
         let mut phase = 0.0f64;
@@ -242,7 +359,7 @@ fn voice_thread_main(
 
         let stream = dev
             .build_output_stream(
-                &cfg.into(),
+                &scfg.into(),
                 move |data: &mut [f32], _| {
                     let deaf = out_shared.deafened.load(Ordering::Relaxed);
                     let master = out_shared.output_gain();
@@ -285,13 +402,20 @@ fn voice_thread_main(
         Some(stream)
     });
 
-    // Build input (microphone) stream
-    let in_stream = host.default_input_device().and_then(|dev| {
-        let cfg = dev.default_input_config().ok()?;
-        let in_rate = cfg.sample_rate().0;
-        let in_ch = cfg.channels() as usize;
+    // Input stream on selected microphone
+    let in_dev = find_input_device(cfg.input_device.as_deref());
+    if let Some(ref d) = in_dev {
+        if let Ok(mut nm) = shared.active_input_name.lock() {
+            *nm = d.name().unwrap_or_default();
+        }
+    }
+    let tx_sock = udp_sock.as_ref().and_then(|s| s.try_clone().ok());
+    let local_only = cfg.server_udp.is_none();
+    let in_stream = in_dev.and_then(|dev| {
+        let scfg = dev.default_input_config().ok()?;
+        let in_rate = scfg.sample_rate().0;
+        let in_ch = scfg.channels() as usize;
         let in_shared = shared.clone();
-        let tx_sock = sock.try_clone().ok()?;
         let mut mono_buf = Vec::with_capacity(2048);
         let mut resampled = Vec::with_capacity(2048);
         let mut frame_acc = VecDeque::<f32>::with_capacity(VOICE_FRAME_SAMPLES * 4);
@@ -300,10 +424,12 @@ fn voice_thread_main(
         let mut seq = 1u16;
         let mut last_voice_at = Instant::now() - Duration::from_secs(5);
         let mut last_keepalive = Instant::now();
+        let uid = cfg.user_id;
+        let cid = cfg.channel_id;
 
         let stream = dev
             .build_input_stream(
-                &cfg.into(),
+                &scfg.into(),
                 move |data: &[f32], _| {
                     let muted = in_shared.muted.load(Ordering::Relaxed);
                     let gain = in_shared.input_gain();
@@ -314,7 +440,6 @@ fn voice_thread_main(
                     }
                     resample_linear(&mono_buf, in_rate, VOICE_SAMPLE_RATE, &mut resampled);
 
-                    // Compute RMS energy for live VU meter & VAD
                     let rms = if resampled.is_empty() {
                         0.0
                     } else {
@@ -339,11 +464,13 @@ fn voice_thread_main(
 
                     if !active {
                         frame_acc.clear();
-                        if last_keepalive.elapsed() >= Duration::from_secs(3) {
-                            last_keepalive = Instant::now();
-                            encode_voice_packet(user_id, channel_id, seq, &[0.0f32; 4], &mut pkt_buf);
-                            seq = seq.wrapping_add(1);
-                            let _ = tx_sock.send(&pkt_buf);
+                        if let Some(ref s) = tx_sock {
+                            if last_keepalive.elapsed() >= Duration::from_secs(3) {
+                                last_keepalive = Instant::now();
+                                encode_voice_packet(uid, cid, seq, &[0.0f32; 4], &mut pkt_buf);
+                                seq = seq.wrapping_add(1);
+                                let _ = s.send(&pkt_buf);
+                            }
                         }
                         return;
                     }
@@ -353,11 +480,12 @@ fn voice_thread_main(
                         for slot in frame_slice.iter_mut() {
                             *slot = frame_acc.pop_front().unwrap_or(0.0);
                         }
-                        encode_voice_packet(user_id, channel_id, seq, &frame_slice, &mut pkt_buf);
-                        seq = seq.wrapping_add(1);
-                        let _ = tx_sock.send(&pkt_buf);
-
-                        if in_shared.loopback.load(Ordering::Relaxed)
+                        if let Some(ref s) = tx_sock {
+                            encode_voice_packet(uid, cid, seq, &frame_slice, &mut pkt_buf);
+                            seq = seq.wrapping_add(1);
+                            let _ = s.send(&pkt_buf);
+                        }
+                        if (local_only || in_shared.loopback.load(Ordering::Relaxed))
                             && !in_shared.deafened.load(Ordering::Relaxed)
                         {
                             if let Ok(mut map) = in_shared.peer_buffers.lock() {
@@ -380,11 +508,15 @@ fn voice_thread_main(
         Some(stream)
     });
 
-    match (in_stream.is_some(), out_stream.is_some()) {
-        (true, true) => set_status("Ses bağlı (WASAPI 24kHz)"),
-        (false, true) => set_status("Mikrofon bulunamadı · Yalnızca dinleme"),
-        (true, false) => set_status("Hoparlör bulunamadı"),
-        (false, false) => set_status("Ses cihazı bulunamadı"),
+    if local_only {
+        set_status("Mikrofon testi aktif");
+    } else {
+        match (in_stream.is_some(), out_stream.is_some()) {
+            (true, true) => set_status("Ses bağlı (WASAPI 24kHz)"),
+            (false, true) => set_status("Mikrofon bulunamadı · Yalnızca dinleme"),
+            (true, false) => set_status("Çıkış cihazı bulunamadı"),
+            (false, false) => set_status("Ses cihazı bulunamadı"),
+        }
     }
 
     while !stop.load(Ordering::Relaxed) {
@@ -393,5 +525,5 @@ fn voice_thread_main(
 
     drop(in_stream);
     drop(out_stream);
-    set_status("Ses bağlantısı kesildi");
+    set_status("Hazır");
 }

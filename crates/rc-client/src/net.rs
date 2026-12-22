@@ -1,8 +1,8 @@
 //! Async TCP client bridge and optional embedded local server launcher.
 
 use rc_proto::{
-    ChannelInfo, ChannelKind, ChatMessage, ClientPacket, ServerPacket, UserInfo, DEFAULT_TCP_PORT,
-    DEFAULT_UDP_PORT,
+    ChannelInfo, ChannelKind, ChatMessage, ClientPacket, PresenceStatus, ServerPacket, UserInfo,
+    DEFAULT_TCP_PORT, DEFAULT_UDP_PORT,
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ pub struct SharedNetState {
     pub connecting: bool,
     pub status: String,
     pub server_name: String,
+    pub server_description: String,
     pub my_user_id: u32,
     pub udp_port: u16,
     pub ping_ms: Option<u32>,
@@ -32,6 +33,7 @@ impl Default for SharedNetState {
             connecting: false,
             status: "Bağlı değil".to_string(),
             server_name: "Rust Communication".to_string(),
+            server_description: String::new(),
             my_user_id: 0,
             udp_port: DEFAULT_UDP_PORT,
             ping_ms: None,
@@ -101,7 +103,15 @@ impl NetClient {
         }
     }
 
-    pub fn connect(&mut self, addr: String, username: String, color: [u8; 3]) {
+    pub fn connect(
+        &mut self,
+        addr: String,
+        username: String,
+        color: [u8; 3],
+        bio: String,
+        status: PresenceStatus,
+        avatar_b64: Option<String>,
+    ) {
         self.disconnect();
         let (tx, mut rx) = mpsc::unbounded_channel::<ClientPacket>();
         self.tx = Some(tx.clone());
@@ -112,34 +122,37 @@ impl NetClient {
         }
 
         let handle = self.rt.spawn(async move {
-            let stream = match tokio::time::timeout(
-                Duration::from_secs(4),
-                TcpStream::connect(&addr),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    if let Ok(mut g) = st.lock() {
-                        g.connecting = false;
-                        g.connected = false;
-                        g.status = format!("Bağlanılamadı: {e}");
+            let stream =
+                match tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(&addr)).await
+                {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        if let Ok(mut g) = st.lock() {
+                            g.connecting = false;
+                            g.connected = false;
+                            g.status = format!("Bağlanılamadı: {e}");
+                        }
+                        return;
                     }
-                    return;
-                }
-                Err(_) => {
-                    if let Ok(mut g) = st.lock() {
-                        g.connecting = false;
-                        g.connected = false;
-                        g.status = "Bağlantı zaman aşımı".to_string();
+                    Err(_) => {
+                        if let Ok(mut g) = st.lock() {
+                            g.connecting = false;
+                            g.connected = false;
+                            g.status = "Bağlantı zaman aşımı".to_string();
+                        }
+                        return;
                     }
-                    return;
-                }
-            };
+                };
             let _ = stream.set_nodelay(true);
             let (read_half, mut write_half) = stream.into_split();
 
-            let _ = tx.send(ClientPacket::Hello { username, color });
+            let _ = tx.send(ClientPacket::Hello {
+                username,
+                color,
+                bio,
+                status,
+                avatar_b64,
+            });
 
             let ping_tx = tx.clone();
             let last_ping_sent = Arc::new(Mutex::new((0u64, Instant::now())));
@@ -179,6 +192,7 @@ impl NetClient {
                         ServerPacket::Welcome {
                             user_id,
                             server_name,
+                            server_description,
                             udp_port,
                             channels,
                             users,
@@ -189,12 +203,20 @@ impl NetClient {
                             g.status = "Bağlı".to_string();
                             g.my_user_id = user_id;
                             g.server_name = server_name;
+                            g.server_description = server_description;
                             g.udp_port = udp_port;
                             g.channels = channels;
                             g.users = users;
                             g.messages = history;
                         }
-                        ServerPacket::StateSync { channels, users } => {
+                        ServerPacket::StateSync {
+                            server_name,
+                            server_description,
+                            channels,
+                            users,
+                        } => {
+                            g.server_name = server_name;
+                            g.server_description = server_description;
                             g.channels = channels;
                             g.users = users;
                         }
@@ -243,5 +265,9 @@ impl NetClient {
 
     pub fn create_channel(&self, name: String, kind: ChannelKind) {
         self.send(ClientPacket::CreateChannel { name, kind });
+    }
+
+    pub fn delete_channel(&self, channel_id: u32) {
+        self.send(ClientPacket::DeleteChannel { channel_id });
     }
 }
