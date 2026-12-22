@@ -1,0 +1,10 @@
+[package]
+name = "rc-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rc-proto = { path = "../rc-proto" }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+chrono = "0.4"

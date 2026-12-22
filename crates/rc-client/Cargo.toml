@@ -1,0 +1,16 @@
+[package]
+name = "rc-client"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rust-communication"
+path = "src/main.rs"
+
+[dependencies]
+cpal = "0.15"
+eframe = "0.31"
+rc-proto = { path = "../rc-proto" }
+rc-server = { path = "../rc-server" }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
